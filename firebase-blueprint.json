@@ -1,0 +1,113 @@
+{
+  "entities": {
+    "StoreSettings": {
+      "title": "StoreSettings",
+      "description": "Synced store configuration for a SwiftPOS merchant account.",
+      "type": "object",
+      "properties": {
+        "storeName": { "type": "string", "description": "Display name of the store (1..120 chars)." },
+        "storeAddress": { "type": "string", "description": "Optional store address (<= 250 chars)." },
+        "storePhone": { "type": "string", "description": "Optional store contact phone (<= 40 chars)." },
+        "trnNumber": { "type": "string", "description": "Optional Tax Registration Number (<= 60 chars)." },
+        "currencyCode": { "type": "string", "description": "ISO currency code e.g. AED, PHP, USD." },
+        "vatPercent": { "type": "number", "description": "Configured VAT percentage (0..100)." },
+        "languageCode": { "type": "string", "description": "Active UI locale code (en, ar, tl, hi, ur)." },
+        "darkThemeMode": { "type": "string", "enum": ["SYSTEM", "LIGHT", "DARK"] },
+        "paperWidthMm": { "type": "integer", "enum": [58, 80] },
+        "smsTemplate": { "type": "string", "description": "Optional custom credit SMS template (<= 500 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." }
+      },
+      "required": ["storeName", "currencyCode", "vatPercent", "languageCode", "darkThemeMode", "paperWidthMm", "createdAt", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Inventory catalog item with unit, stock, and optional expiry date.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Product name (1..160 chars)." },
+        "sku": { "type": "string", "description": "SKU code (0..64 chars)." },
+        "barcode": { "type": "string", "description": "EAN/UPC/QR barcode value (0..80 chars)." },
+        "category": { "type": "string", "description": "Category label (1..60 chars)." },
+        "price": { "type": "number", "description": "Unit selling price (>= 0)." },
+        "cost": { "type": "number", "description": "Unit cost price (>= 0)." },
+        "stock": { "type": "number", "description": "Current stock quantity (>= 0)." },
+        "minStock": { "type": "number", "description": "Low-stock alert threshold (>= 0)." },
+        "unit": { "type": "string", "description": "Display unit e.g. PCs, Kg, Liter, or custom unit (1..30 chars)." },
+        "expiryDateEpochMs": { "type": "integer", "description": "Optional expiry date in epoch milliseconds." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." }
+      },
+      "required": ["name", "sku", "barcode", "category", "price", "cost", "stock", "minStock", "unit", "createdAt", "updatedAt"]
+    },
+    "Sale": {
+      "title": "Sale",
+      "description": "Completed POS transaction with payment method, credit (Utang) status, and refund tracking.",
+      "type": "object",
+      "properties": {
+        "receiptNumber": { "type": "string", "description": "Unique human-readable receipt identifier." },
+        "items": { "type": "array", "description": "Bounded list of line-item maps (1..200 items)." },
+        "subtotal": { "type": "number" },
+        "itemDiscountsTotal": { "type": "number" },
+        "orderDiscountAmount": { "type": "number" },
+        "vatRate": { "type": "number" },
+        "vatAmount": { "type": "number" },
+        "total": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["CASH", "CARD", "SPLIT", "CREDIT"] },
+        "cashPaid": { "type": "number" },
+        "cardPaid": { "type": "number" },
+        "creditAmount": { "type": "number" },
+        "creditStatus": { "type": "string", "enum": ["NONE", "UNPAID", "PAID"] },
+        "customerName": { "type": "string", "description": "Optional credit customer name (<= 120 chars)." },
+        "customerPhone": { "type": "string", "description": "Optional credit customer phone (<= 40 chars)." },
+        "cashierName": { "type": "string", "description": "Staff name who completed the sale." },
+        "status": { "type": "string", "enum": ["COMPLETED", "PARTIAL_REFUND", "REFUNDED"] },
+        "refundedAmount": { "type": "number" },
+        "saleTimestampMs": { "type": "integer", "description": "Original offline/online transaction timestamp in ms." },
+        "notes": { "type": "string", "description": "Optional receipt notes (<= 300 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." }
+      },
+      "required": [
+        "receiptNumber", "items", "subtotal", "itemDiscountsTotal", "orderDiscountAmount",
+        "vatRate", "vatAmount", "total", "paymentMethod", "cashPaid", "cardPaid",
+        "creditAmount", "creditStatus", "cashierName", "status", "refundedAmount",
+        "saleTimestampMs", "createdAt", "updatedAt"
+      ]
+    },
+    "StockLog": {
+      "title": "StockLog",
+      "description": "Immutable inventory adjustment log entry.",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string" },
+        "productName": { "type": "string" },
+        "delta": { "type": "number" },
+        "newStock": { "type": "number" },
+        "reason": { "type": "string" },
+        "staffName": { "type": "string" },
+        "loggedAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." }
+      },
+      "required": ["productId", "productName", "delta", "newStock", "reason", "staffName", "loggedAtMs", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/store_settings/{settingsId}": {
+      "schema": { "$ref": "#/entities/StoreSettings" },
+      "description": "Per-owner synced store settings document."
+    },
+    "/users/{userId}/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Per-owner synced inventory product catalog."
+    },
+    "/users/{userId}/sales/{saleId}": {
+      "schema": { "$ref": "#/entities/Sale" },
+      "description": "Per-owner synced sales, credit (Utang) records, and refunds."
+    },
+    "/users/{userId}/stock_logs/{logId}": {
+      "schema": { "$ref": "#/entities/StockLog" },
+      "description": "Per-owner synced inventory adjustment audit logs."
+    }
+  }
+}

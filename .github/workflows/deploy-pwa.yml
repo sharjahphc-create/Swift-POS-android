@@ -1,0 +1,58 @@
+name: Deploy SwiftPOS PWA / Docs to GitHub Pages
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Build PWA bundle if web package exists
+        run: |
+          if [ -f "package.json" ]; then
+            npm ci
+            npm run build
+            mkdir -p _site
+            cp -r dist/* _site/ 2>/dev/null || cp -r build/* _site/
+          else
+            mkdir -p _site
+            cat << 'EOF' > _site/index.html
+          <!doctype html>
+          <html lang="en">
+          <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SwiftPOS</title></head>
+          <body style="font-family:system-ui,sans-serif;max-width:640px;margin:3rem auto;padding:1rem;">
+            <h1>SwiftPOS (com.sharjahphc.swiftpos)</h1>
+            <p>Offline-first Point of Sale with Firebase Cloud Sync, Credit (Utang) SMS notices, Inventory &amp; Expiry Alerts, ESC/POS Printing, and Reports.</p>
+          </body>
+          </html>
+          EOF
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: '_site'
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,847 @@
+package com.example.ui.screens
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.FileUpload
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.TableChart
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.data.local.ProductEntity
+import com.example.data.local.StockLogEntity
+import com.example.data.local.StoreSettingsEntity
+import com.example.data.model.PosCalculations
+import com.example.data.model.ProductUnits
+import com.example.i18n.AppStrings
+import com.example.i18n.SupportedLocales
+import com.example.ui.theme.DangerRed
+import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.SuccessGreen
+import com.example.ui.theme.WarningAmber
+import com.example.util.ExportHelper
+import com.example.util.SmsHelper
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+private enum class InventoryFilter { ALL, LOW_STOCK, EXPIRING_30D }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun InventoryScreen(
+    products: List<ProductEntity>,
+    stockLogs: List<StockLogEntity>,
+    settings: StoreSettingsEntity,
+    strings: AppStrings,
+    onSaveProduct: (ProductEntity) -> Unit,
+    onDeleteProduct: (ProductEntity) -> Unit,
+    onAdjustStock: (String, Double, String) -> Unit,
+    onImportProducts: (List<ProductEntity>) -> Unit,
+    onShowMessage: (String) -> Unit
+) {
+    val context = LocalContext.current
+    var searchQuery by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf(InventoryFilter.ALL) }
+    var editingProduct by remember { mutableStateOf<ProductEntity?>(null) }
+    var showAddDialog by remember { mutableStateOf(false) }
+    var adjustingProduct by remember { mutableStateOf<ProductEntity?>(null) }
+    var showLogsDialog by remember { mutableStateOf(false) }
+    var confirmingDelete by remember { mutableStateOf<ProductEntity?>(null) }
+
+    val csvImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    val parsed = ExportHelper.parseProductsCsv(stream)
+                    onImportProducts(parsed)
+                }
+            } catch (e: Exception) {
+                onShowMessage("CSV import failed: ${e.localizedMessage}")
+            }
+        }
+    }
+
+    val now = System.currentTimeMillis()
+    val filtered = remember(products, searchQuery, filter) {
+        val q = searchQuery.trim().lowercase(Locale.US)
+        products.filter { p ->
+            val qMatch = q.isEmpty() ||
+                p.name.lowercase(Locale.US).contains(q) ||
+                p.sku.lowercase(Locale.US).contains(q) ||
+                p.barcode.lowercase(Locale.US).contains(q) ||
+                p.category.lowercase(Locale.US).contains(q)
+            val fMatch = when (filter) {
+                InventoryFilter.ALL -> true
+                InventoryFilter.LOW_STOCK -> p.stock <= p.minStock
+                InventoryFilter.EXPIRING_30D -> PosCalculations.isExpiringWithin30Days(p.expiryDateEpochMs, now)
+            }
+            qMatch && fMatch
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // Search + Add button
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("Search product, SKU, barcode...", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("inventory_search_input")
+            )
+            Button(
+                onClick = { showAddDialog = true },
+                modifier = Modifier
+                    .height(52.dp)
+                    .testTag("add_product_button"),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Add")
+            }
+        }
+
+        // Filter Chips + Import/Export Tools
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            FilterChip(
+                selected = filter == InventoryFilter.ALL,
+                onClick = { filter = InventoryFilter.ALL },
+                label = { Text("${strings.allCategories} (${products.size})") }
+            )
+            FilterChip(
+                selected = filter == InventoryFilter.LOW_STOCK,
+                onClick = { filter = InventoryFilter.LOW_STOCK },
+                label = { Text("${strings.lowStock} (${products.count { it.stock <= it.minStock }})") }
+            )
+            FilterChip(
+                selected = filter == InventoryFilter.EXPIRING_30D,
+                onClick = { filter = InventoryFilter.EXPIRING_30D },
+                label = {
+                    val count = products.count { PosCalculations.isExpiringWithin30Days(it.expiryDateEpochMs, now) }
+                    Text("${strings.expiringSoon} ($count)")
+                },
+                modifier = Modifier.testTag("inventory_expiring_filter")
+            )
+        }
+
+        // Responsive Import / Export / Logs action bar
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            OutlinedButton(
+                onClick = { showLogsDialog = true },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(strings.stockLogs, style = MaterialTheme.typography.labelSmall)
+            }
+            OutlinedButton(
+                onClick = { csvImportLauncher.launch(arrayOf("text/*", "application/csv", "application/octet-stream")) },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Icon(Icons.Default.FileUpload, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(strings.importCsv, style = MaterialTheme.typography.labelSmall)
+            }
+            OutlinedButton(
+                onClick = {
+                    val (headers, rows) = ExportHelper.inventoryTableData(filtered)
+                    val file = ExportHelper.writeCsvFile(context, "swiftpos_inventory.csv", headers, rows)
+                    ExportHelper.shareFile(context, file, "text/csv", "Inventory CSV")
+                },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(strings.exportCsv, style = MaterialTheme.typography.labelSmall)
+            }
+            OutlinedButton(
+                onClick = {
+                    val (headers, rows) = ExportHelper.inventoryTableData(filtered)
+                    val file = ExportHelper.writeXlsxFile(context, "swiftpos_inventory.xlsx", "Inventory", headers, rows)
+                    ExportHelper.shareFile(
+                        context,
+                        file,
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        "Inventory Excel"
+                    )
+                },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Icon(Icons.Default.TableChart, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(strings.exportExcel, style = MaterialTheme.typography.labelSmall)
+            }
+            OutlinedButton(
+                onClick = {
+                    val (headers, rows) = ExportHelper.inventoryTableData(filtered)
+                    val file = ExportHelper.writeTablePdfFile(
+                        context = context,
+                        fileName = "swiftpos_inventory.pdf",
+                        title = "${settings.storeName} — Inventory Report",
+                        subtitle = "Total Products: ${filtered.size}",
+                        headers = headers,
+                        rows = rows
+                    )
+                    ExportHelper.shareFile(context, file, "application/pdf", "Inventory PDF")
+                },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(strings.exportPdf, style = MaterialTheme.typography.labelSmall)
+            }
+        }
+
+        // Responsive Mobile Product Cards List
+        if (filtered.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(Icons.Default.Inventory2, contentDescription = null, modifier = Modifier.size(44.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))
+                    Spacer(Modifier.height(6.dp))
+                    Text("No products match this filter", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 20.dp)
+            ) {
+                items(filtered, key = { it.id }) { product ->
+                    InventoryProductCard(
+                        product = product,
+                        currencyCode = settings.currencyCode,
+                        onAdjust = { adjustingProduct = product },
+                        onEdit = { editingProduct = product },
+                        onDelete = { confirmingDelete = product }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showAddDialog) {
+        ProductEditorDialog(
+            initialProduct = null,
+            currencyCode = settings.currencyCode,
+            onDismiss = { showAddDialog = false },
+            onSave = { p ->
+                onSaveProduct(p)
+                showAddDialog = false
+            }
+        )
+    }
+
+    editingProduct?.let { prod ->
+        ProductEditorDialog(
+            initialProduct = prod,
+            currencyCode = settings.currencyCode,
+            onDismiss = { editingProduct = null },
+            onSave = { p ->
+                onSaveProduct(p)
+                editingProduct = null
+            }
+        )
+    }
+
+    adjustingProduct?.let { prod ->
+        StockAdjustmentDialog(
+            product = prod,
+            onDismiss = { adjustingProduct = null },
+            onConfirm = { delta, reason ->
+                onAdjustStock(prod.id, delta, reason)
+                adjustingProduct = null
+            }
+        )
+    }
+
+    if (showLogsDialog) {
+        StockLogsModal(
+            logs = stockLogs,
+            onDismiss = { showLogsDialog = false }
+        )
+    }
+
+    confirmingDelete?.let { prod ->
+        AlertDialog(
+            onDismissRequest = { confirmingDelete = null },
+            title = { Text("Delete Product?") },
+            text = { Text("Remove \"${prod.name}\" from inventory? Existing sales history will be kept.") },
+            confirmButton = {
+                Button(onClick = {
+                    onDeleteProduct(prod)
+                    confirmingDelete = null
+                }) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmingDelete = null }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun InventoryProductCard(
+    product: ProductEntity,
+    currencyCode: String,
+    onAdjust: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val now = System.currentTimeMillis()
+    val isExpired = PosCalculations.isExpired(product.expiryDateEpochMs, now)
+    val isExpiring = !isExpired && PosCalculations.isExpiringWithin30Days(product.expiryDateEpochMs, now)
+    val isLow = product.stock <= product.minStock
+    val fmt = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 1.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = product.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${product.category} • SKU: ${product.sku.ifBlank { "-" }} • BC: ${product.barcode.ifBlank { "-" }}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = SupportedLocales.formatMoney(product.price, currencyCode),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "per ${product.unit}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            // Status Badges Row (FlowRow prevents overlap on small phones!)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                val stockColor = if (isLow) DangerRed else SuccessGreen
+                Surface(shape = RoundedCornerShape(8.dp), color = stockColor.copy(alpha = 0.14f)) {
+                    Text(
+                        text = "Stock: ${SmsHelper.formatQuantity(product.stock)} ${product.unit} (min ${SmsHelper.formatQuantity(product.minStock)})",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = stockColor,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+                if (product.expiryDateEpochMs != null) {
+                    val expColor = when {
+                        isExpired -> DangerRed
+                        isExpiring -> WarningAmber
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    val expLabel = if (isExpired) {
+                        "EXPIRED (${fmt.format(Date(product.expiryDateEpochMs))})"
+                    } else {
+                        "Exp: ${fmt.format(Date(product.expiryDateEpochMs))}"
+                    }
+                    Surface(shape = RoundedCornerShape(8.dp), color = expColor.copy(alpha = 0.14f)) {
+                        Text(
+                            text = expLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = expColor,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider()
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onAdjust,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Adjust Stock", style = MaterialTheme.typography.labelSmall)
+                }
+                OutlinedButton(
+                    onClick = onEdit,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Edit", style = MaterialTheme.typography.labelSmall)
+                }
+                OutlinedButton(
+                    onClick = onDelete,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = DangerRed, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Delete", style = MaterialTheme.typography.labelSmall, color = DangerRed)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ProductEditorDialog(
+    initialProduct: ProductEntity?,
+    currencyCode: String,
+    onDismiss: () -> Unit,
+    onSave: (ProductEntity) -> Unit
+) {
+    val fmt = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
+    var name by remember { mutableStateOf(initialProduct?.name.orEmpty()) }
+    var sku by remember { mutableStateOf(initialProduct?.sku.orEmpty()) }
+    var barcode by remember { mutableStateOf(initialProduct?.barcode.orEmpty()) }
+    var category by remember { mutableStateOf(initialProduct?.category ?: "General") }
+    var price by remember { mutableStateOf(initialProduct?.price?.toString().orEmpty()) }
+    var cost by remember { mutableStateOf(initialProduct?.cost?.toString().orEmpty()) }
+    var stock by remember { mutableStateOf(initialProduct?.stock?.toString() ?: "0") }
+    var minStock by remember { mutableStateOf(initialProduct?.minStock?.toString() ?: "5") }
+
+    val initialIsStandard = initialProduct == null || initialProduct.unit in ProductUnits.standardUnits
+    var selectedUnit by remember {
+        mutableStateOf(if (initialIsStandard) (initialProduct?.unit ?: "PCs") else "Other")
+    }
+    var customUnit by remember {
+        mutableStateOf(if (!initialIsStandard) initialProduct?.unit.orEmpty() else "")
+    }
+    var unitMenuOpen by remember { mutableStateOf(false) }
+
+    var expiryText by remember {
+        mutableStateOf(initialProduct?.expiryDateEpochMs?.let { fmt.format(Date(it)) }.orEmpty())
+    }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (initialProduct == null) "Add Product" else "Edit Product") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it; errorMsg = null },
+                    label = { Text("Product Name *") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = sku,
+                        onValueChange = { sku = it },
+                        label = { Text("SKU") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = barcode,
+                        onValueChange = { barcode = it },
+                        label = { Text("Barcode") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                OutlinedTextField(
+                    value = category,
+                    onValueChange = { category = it },
+                    label = { Text("Category") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = price,
+                        onValueChange = { price = it.filter { c -> c.isDigit() || c == '.' } },
+                        label = { Text("Price ($currencyCode) *") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = cost,
+                        onValueChange = { cost = it.filter { c -> c.isDigit() || c == '.' } },
+                        label = { Text("Cost") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = stock,
+                        onValueChange = { stock = it.filter { c -> c.isDigit() || c == '.' } },
+                        label = { Text("Stock") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = minStock,
+                        onValueChange = { minStock = it.filter { c -> c.isDigit() || c == '.' } },
+                        label = { Text("Min Alert") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // Product Units Dropdown (PCs, Kg, Gram, Liter, Bottle, Pack, Sachet, Tray, Other)
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    OutlinedTextField(
+                        value = selectedUnit,
+                        onValueChange = {},
+                        readOnly = true,
+                        label = { Text("Product Unit") },
+                        trailingIcon = { Icon(Icons.Default.ArrowDropDown, contentDescription = null) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { unitMenuOpen = true }
+                    )
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .clickable { unitMenuOpen = true }
+                            .testTag("product_unit_dropdown")
+                    )
+                    DropdownMenu(
+                        expanded = unitMenuOpen,
+                        onDismissRequest = { unitMenuOpen = false }
+                    ) {
+                        ProductUnits.standardUnits.forEach { u ->
+                            DropdownMenuItem(
+                                text = { Text(u) },
+                                onClick = {
+                                    selectedUnit = u
+                                    unitMenuOpen = false
+                                }
+                            )
+                        }
+                    }
+                }
+
+                if (selectedUnit == "Other") {
+                    OutlinedTextField(
+                        value = customUnit,
+                        onValueChange = { customUnit = it },
+                        label = { Text("Custom Unit Name (e.g. Box, Can, Dozen)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("custom_unit_input")
+                    )
+                }
+
+                // Optional Expiry Date
+                OutlinedTextField(
+                    value = expiryText,
+                    onValueChange = { expiryText = it },
+                    label = { Text("Expiry Date (optional, YYYY-MM-DD)") },
+                    placeholder = { Text("2026-12-31") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("+7d" to 7L, "+25d" to 25L, "+90d" to 90L, "+365d" to 365L).forEach { (lbl, days) ->
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                expiryText = fmt.format(Date(System.currentTimeMillis() + days * PosCalculations.MILLIS_PER_DAY))
+                            },
+                            label = { Text(lbl) }
+                        )
+                    }
+                    if (expiryText.isNotBlank()) {
+                        FilterChip(
+                            selected = false,
+                            onClick = { expiryText = "" },
+                            label = { Text("Clear") }
+                        )
+                    }
+                }
+
+                if (errorMsg != null) {
+                    Text(errorMsg!!, color = DangerRed, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                if (name.isBlank()) {
+                    errorMsg = "Product name is required"
+                    return@Button
+                }
+                val parsedPrice = price.toDoubleOrNull()
+                if (parsedPrice == null || parsedPrice < 0.0) {
+                    errorMsg = "Enter a valid selling price"
+                    return@Button
+                }
+                val expiryMs = if (expiryText.isBlank()) {
+                    null
+                } else {
+                    try {
+                        fmt.isLenient = false
+                        fmt.parse(expiryText.trim())?.time
+                    } catch (_: Exception) {
+                        errorMsg = "Expiry date must be YYYY-MM-DD"
+                        return@Button
+                    }
+                }
+                val unit = ProductUnits.resolveDisplayUnit(selectedUnit, customUnit)
+                onSave(
+                    ProductEntity(
+                        id = initialProduct?.id ?: "prod_${UUID.randomUUID().toString().replace("-", "").take(10)}",
+                        name = name.trim(),
+                        sku = sku.trim(),
+                        barcode = barcode.trim(),
+                        category = category.trim().ifBlank { "General" },
+                        price = parsedPrice,
+                        cost = (cost.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0),
+                        stock = (stock.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0),
+                        minStock = (minStock.toDoubleOrNull() ?: 5.0).coerceAtLeast(0.0),
+                        unit = unit,
+                        expiryDateEpochMs = expiryMs
+                    )
+                )
+            }) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+private fun StockAdjustmentDialog(
+    product: ProductEntity,
+    onDismiss: () -> Unit,
+    onConfirm: (Double, String) -> Unit
+) {
+    var isAdd by remember { mutableStateOf(true) }
+    var amountText by remember { mutableStateOf("10") }
+    var reason by remember { mutableStateOf("Restock") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Adjust Stock: ${product.name}") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Current Stock: ${SmsHelper.formatQuantity(product.stock)} ${product.unit}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = isAdd, onClick = { isAdd = true; reason = "Restock" }, label = { Text("+ Add Stock") })
+                    FilterChip(selected = !isAdd, onClick = { isAdd = false; reason = "Damaged / Shrinkage" }, label = { Text("- Deduct Stock") })
+                }
+                OutlinedTextField(
+                    value = amountText,
+                    onValueChange = { amountText = it.filter { c -> c.isDigit() || c == '.' } },
+                    label = { Text("Quantity (${product.unit})") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = reason,
+                    onValueChange = { reason = it },
+                    label = { Text("Reason") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                val qty = amountText.toDoubleOrNull() ?: 0.0
+                if (qty > 0.0) {
+                    onConfirm(if (isAdd) qty else -qty, reason.trim().ifBlank { "Manual Adjustment" })
+                }
+            }) { Text("Apply") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+private fun StockLogsModal(
+    logs: List<StockLogEntity>,
+    onDismiss: () -> Unit
+) {
+    val fmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.US) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Stock Adjustment History (${logs.size})") },
+        text = {
+            if (logs.isEmpty()) {
+                Text("No stock adjustments recorded yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(logs, key = { it.id }) { log ->
+                        val isPositive = log.delta >= 0.0
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(log.productName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                    Text(
+                                        text = "${if (isPositive) "+" else ""}${SmsHelper.formatQuantity(log.delta)}",
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isPositive) SuccessGreen else DangerRed
+                                    )
+                                }
+                                Text(
+                                    text = "${log.reason} • New: ${SmsHelper.formatQuantity(log.newStock)} • ${log.staffName} • ${fmt.format(Date(log.timestampMs))}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
+    )
+}

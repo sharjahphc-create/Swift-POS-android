@@ -1,0 +1,6 @@
+{
+  "name": "SwiftPOS",
+  "description": "Offline-first Point of Sale with PIN access, barcode scanning, credit (Utang) SMS notices, inventory & expiry tracking, ESC/POS printing, reports, and real-time Firebase cloud sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

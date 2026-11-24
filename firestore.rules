@@ -1,0 +1,235 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL PRIMITIVES ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isNonNegNumber(v) {
+      return (v is int || v is float) && v >= 0;
+    }
+
+    function isNumber(v) {
+      return (v is int || v is float);
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // --- ENTITY VALIDATION BLUEPRINTS ---
+    function isValidStoreSettings(data) {
+      return data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 120 &&
+             data.currencyCode is string && data.currencyCode.size() >= 1 && data.currencyCode.size() <= 10 &&
+             isNumber(data.vatPercent) && data.vatPercent >= 0 && data.vatPercent <= 100 &&
+             data.languageCode is string && data.languageCode.size() >= 2 && data.languageCode.size() <= 10 &&
+             data.darkThemeMode is string && data.darkThemeMode in ['SYSTEM', 'LIGHT', 'DARK'] &&
+             data.paperWidthMm is int && data.paperWidthMm in [58, 80] &&
+             (!('storeAddress' in data) || data.storeAddress == null || (data.storeAddress is string && data.storeAddress.size() <= 250)) &&
+             (!('storePhone' in data) || data.storePhone == null || (data.storePhone is string && data.storePhone.size() <= 40)) &&
+             (!('trnNumber' in data) || data.trnNumber == null || (data.trnNumber is string && data.trnNumber.size() <= 60)) &&
+             (!('smsTemplate' in data) || data.smsTemplate == null || (data.smsTemplate is string && data.smsTemplate.size() <= 500)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidProduct(data) {
+      return data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+             data.sku is string && data.sku.size() <= 64 &&
+             data.barcode is string && data.barcode.size() <= 80 &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 60 &&
+             isNonNegNumber(data.price) &&
+             isNonNegNumber(data.cost) &&
+             isNonNegNumber(data.stock) &&
+             isNonNegNumber(data.minStock) &&
+             data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 30 &&
+             (!('expiryDateEpochMs' in data) || data.expiryDateEpochMs == null || (data.expiryDateEpochMs is int && data.expiryDateEpochMs >= 0)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidSale(data) {
+      return data.receiptNumber is string && data.receiptNumber.size() >= 1 && data.receiptNumber.size() <= 60 &&
+             data.items is list && data.items.size() >= 1 && data.items.size() <= 200 && data.items[0] is map &&
+             isNonNegNumber(data.subtotal) &&
+             isNonNegNumber(data.itemDiscountsTotal) &&
+             isNonNegNumber(data.orderDiscountAmount) &&
+             isNumber(data.vatRate) && data.vatRate >= 0 && data.vatRate <= 100 &&
+             isNonNegNumber(data.vatAmount) &&
+             isNonNegNumber(data.total) &&
+             data.paymentMethod is string && data.paymentMethod in ['CASH', 'CARD', 'SPLIT', 'CREDIT'] &&
+             isNonNegNumber(data.cashPaid) &&
+             isNonNegNumber(data.cardPaid) &&
+             isNonNegNumber(data.creditAmount) &&
+             data.creditStatus is string && data.creditStatus in ['NONE', 'UNPAID', 'PAID'] &&
+             data.cashierName is string && data.cashierName.size() >= 1 && data.cashierName.size() <= 80 &&
+             data.status is string && data.status in ['COMPLETED', 'PARTIAL_REFUND', 'REFUNDED'] &&
+             isNonNegNumber(data.refundedAmount) &&
+             data.saleTimestampMs is int && data.saleTimestampMs >= 0 &&
+             (!('customerName' in data) || data.customerName == null || (data.customerName is string && data.customerName.size() <= 120)) &&
+             (!('customerPhone' in data) || data.customerPhone == null || (data.customerPhone is string && data.customerPhone.size() <= 40)) &&
+             (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 300)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidStockLog(data) {
+      return data.productId is string && data.productId.size() >= 1 && data.productId.size() <= 128 &&
+             data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 160 &&
+             isNumber(data.delta) &&
+             isNonNegNumber(data.newStock) &&
+             data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 120 &&
+             data.staffName is string && data.staffName.size() >= 1 && data.staffName.size() <= 80 &&
+             data.loggedAtMs is int && data.loggedAtMs >= 0 &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    // --- USER-SCOPED STORE COLLECTIONS ---
+    match /users/{userId} {
+
+      // 1. Store Settings
+      match /store_settings/{settingsId} {
+        allow get: if isOwner(userId) && isValidId(settingsId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidId(settingsId) &&
+                         incoming().keys().hasAll([
+                           'storeName', 'currencyCode', 'vatPercent',
+                           'languageCode', 'darkThemeMode', 'paperWidthMm',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'storeName', 'storeAddress', 'storePhone', 'trnNumber',
+                           'currencyCode', 'vatPercent', 'languageCode', 'darkThemeMode',
+                           'paperWidthMm', 'smsTemplate', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidStoreSettings(incoming());
+        allow update: if isOwner(userId) &&
+                         isValidId(settingsId) &&
+                         isValidStoreSettings(incoming()) &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'storeName', 'storeAddress', 'storePhone', 'trnNumber',
+                           'currencyCode', 'vatPercent', 'languageCode', 'darkThemeMode',
+                           'paperWidthMm', 'smsTemplate', 'updatedAt'
+                         ]);
+        allow delete: if isOwner(userId) && isValidId(settingsId);
+      }
+
+      // 2. Inventory Products
+      match /products/{productId} {
+        allow get: if isOwner(userId) && isValidId(productId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidId(productId) &&
+                         incoming().keys().hasAll([
+                           'name', 'sku', 'barcode', 'category', 'price',
+                           'cost', 'stock', 'minStock', 'unit', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'name', 'sku', 'barcode', 'category', 'price',
+                           'cost', 'stock', 'minStock', 'unit', 'expiryDateEpochMs',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidProduct(incoming());
+        allow update: if isOwner(userId) &&
+                         isValidId(productId) &&
+                         isValidProduct(incoming()) &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'name', 'sku', 'barcode', 'category', 'price',
+                           'cost', 'stock', 'minStock', 'unit', 'expiryDateEpochMs',
+                           'updatedAt'
+                         ]);
+        allow delete: if isOwner(userId) && isValidId(productId);
+      }
+
+      // 3. Sales, Credit (Utang) & Refunds
+      match /sales/{saleId} {
+        allow get: if isOwner(userId) && isValidId(saleId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidId(saleId) &&
+                         incoming().keys().hasAll([
+                           'receiptNumber', 'items', 'subtotal', 'itemDiscountsTotal',
+                           'orderDiscountAmount', 'vatRate', 'vatAmount', 'total',
+                           'paymentMethod', 'cashPaid', 'cardPaid', 'creditAmount',
+                           'creditStatus', 'cashierName', 'status', 'refundedAmount',
+                           'saleTimestampMs', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'receiptNumber', 'items', 'subtotal', 'itemDiscountsTotal',
+                           'orderDiscountAmount', 'vatRate', 'vatAmount', 'total',
+                           'paymentMethod', 'cashPaid', 'cardPaid', 'creditAmount',
+                           'creditStatus', 'customerName', 'customerPhone', 'cashierName',
+                           'status', 'refundedAmount', 'saleTimestampMs', 'notes',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidSale(incoming());
+        allow update: if isOwner(userId) &&
+                         isValidId(saleId) &&
+                         isValidSale(incoming()) &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().receiptNumber == existing().receiptNumber &&
+                         incoming().saleTimestampMs == existing().saleTimestampMs &&
+                         (
+                           // Action: Mark unpaid credit (Utang) as Paid
+                           (existing().creditStatus == 'UNPAID' &&
+                            incoming().creditStatus == 'PAID' &&
+                            incoming().diff(existing()).affectedKeys().hasOnly([
+                              'creditStatus', 'cashPaid', 'cardPaid', 'updatedAt'
+                            ])) ||
+                           // Action: Process partial or full refund (locked once fully REFUNDED)
+                           (existing().status != 'REFUNDED' &&
+                            incoming().status in ['PARTIAL_REFUND', 'REFUNDED'] &&
+                            incoming().diff(existing()).affectedKeys().hasOnly([
+                              'status', 'refundedAmount', 'items', 'creditStatus', 'updatedAt'
+                            ]))
+                         );
+        allow delete: if false;
+      }
+
+      // 4. Stock Adjustment Logs (immutable audit trail)
+      match /stock_logs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidId(logId) &&
+                         incoming().keys().hasAll([
+                           'productId', 'productName', 'delta', 'newStock',
+                           'reason', 'staffName', 'loggedAtMs', 'createdAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'productId', 'productName', 'delta', 'newStock',
+                           'reason', 'staffName', 'loggedAtMs', 'createdAt'
+                         ]) &&
+                         isValidStockLog(incoming());
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(logId);
+      }
+    }
+  }
+}
