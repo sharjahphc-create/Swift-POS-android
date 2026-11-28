@@ -1,0 +1,1217 @@
+package com.example.data.remote
+
+import android.content.Context
+import com.example.data.local.AuditLogEntity
+import com.example.data.local.CreditCustomerEntity
+import com.example.data.local.CreditPaymentEntity
+import com.example.data.local.HeldOrderEntity
+import com.example.data.local.LoyaltyMemberEntity
+import com.example.data.local.ProductEntity
+import com.example.data.local.SaleEntity
+import com.example.data.local.ShiftEntity
+import com.example.data.local.StaffEntity
+import com.example.data.local.StockLogEntity
+import com.example.data.local.StoreSettingsEntity
+import com.example.data.model.CreditStatus
+import com.example.data.model.SaleLineItem
+import com.example.data.model.SaleStatus
+import com.example.data.model.ShiftStatus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+data class DriveSnapshot(
+    val schemaVersion: Int = 9,
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val settingsUpdatedAtMs: Long = 0L,
+    val storeSettings: StoreSettingsEntity? = null,
+    val staff: List<StaffEntity> = emptyList(),
+    val products: List<ProductEntity> = emptyList(),
+    val sales: List<SaleEntity> = emptyList(),
+    val stockLogs: List<StockLogEntity> = emptyList(),
+    val heldOrders: List<HeldOrderEntity> = emptyList(),
+    val deletedProductIds: Map<String, Long> = emptyMap(),
+    val deletedStaffIds: Map<String, Long> = emptyMap(),
+    val deletedHeldOrderIds: Map<String, Long> = emptyMap(),
+    val creditPayments: List<CreditPaymentEntity> = emptyList(),
+    val creditCustomers: List<CreditCustomerEntity> = emptyList(),
+    val shifts: List<ShiftEntity> = emptyList(),
+    val auditLogs: List<AuditLogEntity> = emptyList(),
+    val loyaltyMembers: List<LoyaltyMemberEntity> = emptyList()
+)
+
+data class DriveSyncOutcome(
+    val mergedSnapshot: DriveSnapshot,
+    val remoteModifiedTime: String?,
+    val fileId: String
+)
+
+class DriveAuthRequiredException(message: String) : IOException(message)
+
+/**
+ * Free, zero-subscription cloud sync backed directly by the owner's own Google Drive
+ * (`SwiftPOS Sync/swiftpos_store_data.json` using the least-privilege `drive.file` scope).
+ */
+class GoogleDriveSyncRepository(
+    private val appContext: Context,
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
+        .build()
+) {
+    @Volatile
+    private var cachedFolderId: String? = null
+
+    @Volatile
+    private var cachedFileId: String? = null
+
+    fun clearCachedIds() {
+        cachedFolderId = null
+        cachedFileId = null
+    }
+
+    /**
+     * Performs a conflict-safe Pull -> Merge -> Push cycle against Google Drive.
+     * Triggered immediately whenever a product/staff is registered or a purchase/credit/refund completes.
+     */
+    suspend fun syncSnapshot(localSnapshot: DriveSnapshot): Result<DriveSyncOutcome> = withContext(Dispatchers.IO) {
+        executeWithTokenRetry { token ->
+            val folderId = findOrCreateSyncFolder(token)
+            val existingFile = findSyncFile(token, folderId)
+
+            val remoteSnapshot = if (existingFile != null) {
+                downloadSnapshot(token, existingFile.first)
+            } else {
+                null
+            }
+
+            val merged = if (remoteSnapshot != null) {
+                mergeSnapshots(local = localSnapshot, remote = remoteSnapshot)
+            } else {
+                localSnapshot.copy(updatedAtMs = System.currentTimeMillis())
+            }
+
+            val jsonPayload = serializeSnapshot(merged)
+            val (fileId, modifiedTime) = if (existingFile != null) {
+                updateSyncFile(token, existingFile.first, jsonPayload)
+            } else {
+                createSyncFile(token, folderId, jsonPayload)
+            }
+            cachedFileId = fileId
+            DriveSyncOutcome(
+                mergedSnapshot = merged,
+                remoteModifiedTime = modifiedTime,
+                fileId = fileId
+            )
+        }
+    }
+
+    /**
+     * Lightweight metadata check for remote owner monitoring so we only download when another device pushed changes.
+     */
+    suspend fun checkRemoteModifiedTime(): Result<String?> = withContext(Dispatchers.IO) {
+        executeWithTokenRetry { token ->
+            val fileId = cachedFileId ?: run {
+                val folderId = findExistingFolder(token) ?: return@executeWithTokenRetry null
+                val file = findSyncFile(token, folderId) ?: return@executeWithTokenRetry null
+                cachedFileId = file.first
+                return@executeWithTokenRetry file.second
+            }
+            val safeId = validateDriveId(fileId)
+            val url = "$DRIVE_FILES_URL/$safeId".toHttpUrl().newBuilder()
+                .addQueryParameter("fields", "id,modifiedTime,trashed")
+                .build()
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 401) throw UnauthorizedDriveException()
+                if (resp.code == 404) {
+                    cachedFileId = null
+                    return@executeWithTokenRetry null
+                }
+                if (!resp.isSuccessful) {
+                    throw IOException("Drive check failed (HTTP ${resp.code})")
+                }
+                val json = JSONObject(resp.body?.string().orEmpty())
+                if (json.optBoolean("trashed", false)) {
+                    cachedFileId = null
+                    return@executeWithTokenRetry null
+                }
+                json.optString("modifiedTime").takeIf { it.isNotBlank() }
+            }
+        }
+    }
+
+    /**
+     * Pulls the latest Google Drive snapshot and merges it into local data (used during remote owner monitoring).
+     */
+    suspend fun pullAndMerge(localSnapshot: DriveSnapshot): Result<DriveSyncOutcome?> = withContext(Dispatchers.IO) {
+        executeWithTokenRetry { token ->
+            val folderId = findExistingFolder(token) ?: return@executeWithTokenRetry null
+            val existingFile = findSyncFile(token, folderId) ?: return@executeWithTokenRetry null
+            val remote = downloadSnapshot(token, existingFile.first) ?: return@executeWithTokenRetry null
+            val merged = mergeSnapshots(local = localSnapshot, remote = remote)
+            cachedFileId = existingFile.first
+            DriveSyncOutcome(
+                mergedSnapshot = merged,
+                remoteModifiedTime = existingFile.second,
+                fileId = existingFile.first
+            )
+        }
+    }
+
+    private suspend fun <T> executeWithTokenRetry(block: (token: String) -> T): Result<T> {
+        return try {
+            val firstToken = GoogleDriveAuthManager.getFreshAccessToken(appContext, forceRefresh = false)
+                ?: throw DriveAuthRequiredException("Reconnect Google Drive in Settings to resume syncing")
+            try {
+                Result.success(block(firstToken))
+            } catch (_: UnauthorizedDriveException) {
+                val refreshed = GoogleDriveAuthManager.getFreshAccessToken(appContext, forceRefresh = true)
+                    ?: throw DriveAuthRequiredException("Google Drive session expired. Please reconnect in Settings.")
+                Result.success(block(refreshed))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun findExistingFolder(token: String): String? {
+        cachedFolderId?.let { return it }
+        val query = "name = '$SYNC_FOLDER_NAME' and mimeType = '$FOLDER_MIME' and trashed = false"
+        val url = DRIVE_FILES_URL.toHttpUrl().newBuilder()
+            .addQueryParameter("q", query)
+            .addQueryParameter("spaces", "drive")
+            .addQueryParameter("fields", "files(id,name)")
+            .addQueryParameter("pageSize", "5")
+            .build()
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw UnauthorizedDriveException()
+            if (!resp.isSuccessful) throw IOException("Drive folder lookup failed (HTTP ${resp.code})")
+            val files = JSONObject(resp.body?.string().orEmpty()).optJSONArray("files")
+            val id = files?.optJSONObject(0)?.optString("id")?.takeIf { it.isNotBlank() }
+            if (id != null) {
+                cachedFolderId = validateDriveId(id)
+            }
+            return cachedFolderId
+        }
+    }
+
+    private fun findOrCreateSyncFolder(token: String): String {
+        findExistingFolder(token)?.let { return it }
+        val metadata = JSONObject().apply {
+            put("name", SYNC_FOLDER_NAME)
+            put("mimeType", FOLDER_MIME)
+        }
+        val req = Request.Builder()
+            .url("$DRIVE_FILES_URL?fields=id")
+            .header("Authorization", "Bearer $token")
+            .post(metadata.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw UnauthorizedDriveException()
+            if (!resp.isSuccessful) throw IOException("Could not create '$SYNC_FOLDER_NAME' folder (HTTP ${resp.code})")
+            val id = JSONObject(resp.body?.string().orEmpty()).optString("id")
+            val validId = validateDriveId(id)
+            cachedFolderId = validId
+            return validId
+        }
+    }
+
+    private fun findSyncFile(token: String, folderId: String): Pair<String, String?>? {
+        val safeFolder = validateDriveId(folderId)
+        val query = "name = '$SYNC_FILE_NAME' and '$safeFolder' in parents and trashed = false"
+        val url = DRIVE_FILES_URL.toHttpUrl().newBuilder()
+            .addQueryParameter("q", query)
+            .addQueryParameter("spaces", "drive")
+            .addQueryParameter("fields", "files(id,modifiedTime)")
+            .addQueryParameter("orderBy", "modifiedTime desc")
+            .addQueryParameter("pageSize", "5")
+            .build()
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw UnauthorizedDriveException()
+            if (!resp.isSuccessful) throw IOException("Drive file lookup failed (HTTP ${resp.code})")
+            val files = JSONObject(resp.body?.string().orEmpty()).optJSONArray("files")
+            val first = files?.optJSONObject(0) ?: return null
+            val id = first.optString("id").takeIf { it.isNotBlank() } ?: return null
+            val modTime = first.optString("modifiedTime").takeIf { it.isNotBlank() }
+            return validateDriveId(id) to modTime
+        }
+    }
+
+    private fun downloadSnapshot(token: String, fileId: String): DriveSnapshot? {
+        val safeId = validateDriveId(fileId)
+        val url = "$DRIVE_FILES_URL/$safeId".toHttpUrl().newBuilder()
+            .addQueryParameter("alt", "media")
+            .build()
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw UnauthorizedDriveException()
+            if (resp.code == 404) {
+                cachedFileId = null
+                return null
+            }
+            if (!resp.isSuccessful) throw IOException("Drive download failed (HTTP ${resp.code})")
+            val raw = resp.body?.string().orEmpty()
+            if (raw.isBlank()) return null
+            return parseSnapshot(raw)
+        }
+    }
+
+    private fun createSyncFile(token: String, folderId: String, jsonPayload: String): Pair<String, String?> {
+        val safeFolder = validateDriveId(folderId)
+        val boundary = "swiftpos_${UUID.randomUUID().toString().replace("-", "")}"
+        val metadata = JSONObject().apply {
+            put("name", SYNC_FILE_NAME)
+            put("parents", JSONArray().put(safeFolder))
+            put("mimeType", "application/json")
+        }
+        val bodyStr = buildString {
+            append("--$boundary\r\n")
+            append("Content-Type: application/json; charset=UTF-8\r\n\r\n")
+            append(metadata.toString())
+            append("\r\n--$boundary\r\n")
+            append("Content-Type: application/json; charset=UTF-8\r\n\r\n")
+            append(jsonPayload)
+            append("\r\n--$boundary--")
+        }
+        val url = DRIVE_UPLOAD_URL.toHttpUrl().newBuilder()
+            .addQueryParameter("uploadType", "multipart")
+            .addQueryParameter("fields", "id,modifiedTime")
+            .build()
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .post(bodyStr.toRequestBody("multipart/related; boundary=$boundary".toMediaType()))
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw UnauthorizedDriveException()
+            if (!resp.isSuccessful) throw IOException("Drive upload failed (HTTP ${resp.code})")
+            val obj = JSONObject(resp.body?.string().orEmpty())
+            val id = validateDriveId(obj.optString("id"))
+            val modTime = obj.optString("modifiedTime").takeIf { it.isNotBlank() }
+            return id to modTime
+        }
+    }
+
+    private fun updateSyncFile(token: String, fileId: String, jsonPayload: String): Pair<String, String?> {
+        val safeId = validateDriveId(fileId)
+        val url = "$DRIVE_UPLOAD_URL/$safeId".toHttpUrl().newBuilder()
+            .addQueryParameter("uploadType", "media")
+            .addQueryParameter("fields", "id,modifiedTime")
+            .build()
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .patch(jsonPayload.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw UnauthorizedDriveException()
+            if (!resp.isSuccessful) throw IOException("Drive update failed (HTTP ${resp.code})")
+            val obj = JSONObject(resp.body?.string().orEmpty())
+            val id = validateDriveId(obj.optString("id").ifBlank { safeId })
+            val modTime = obj.optString("modifiedTime").takeIf { it.isNotBlank() }
+            return id to modTime
+        }
+    }
+
+    private fun validateDriveId(raw: String): String {
+        val trimmed = raw.trim()
+        require(trimmed.isNotEmpty() && DRIVE_ID_REGEX.matches(trimmed)) {
+            "Invalid Google Drive resource identifier"
+        }
+        return trimmed
+    }
+
+    private class UnauthorizedDriveException : IOException("Drive token unauthorized (401)")
+
+    companion object {
+        const val SYNC_FOLDER_NAME = "SwiftPOS Sync"
+        const val SYNC_FILE_NAME = "swiftpos_store_data.json"
+        private const val FOLDER_MIME = "application/vnd.google-apps.folder"
+        private const val DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files"
+        private const val DRIVE_UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
+        private val JSON_MEDIA_TYPE = "application/json; charset=UTF-8".toMediaType()
+        private val DRIVE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{4,200}$")
+        private const val TOMBSTONE_RETENTION_MS = 30L * 24L * 60L * 60L * 1000L
+
+        /**
+         * Conflict-safe bi-directional merge between local POS data and Google Drive snapshot.
+         */
+        fun mergeSnapshots(
+            local: DriveSnapshot,
+            remote: DriveSnapshot,
+            nowMs: Long = System.currentTimeMillis()
+        ): DriveSnapshot {
+            val cutoff = nowMs - TOMBSTONE_RETENTION_MS
+
+            // 1. Merge product tombstones & products (last-write-wins by updatedAtMs)
+            val mergedDeletedProducts = mergeTombstones(local.deletedProductIds, remote.deletedProductIds, cutoff)
+            val productMap = linkedMapOf<String, ProductEntity>()
+            (remote.products + local.products).forEach { prod ->
+                val deletedAt = mergedDeletedProducts[prod.id]
+                if (deletedAt != null && deletedAt >= prod.updatedAtMs) return@forEach
+                val existing = productMap[prod.id]
+                if (existing == null || prod.updatedAtMs >= existing.updatedAtMs) {
+                    productMap[prod.id] = prod
+                }
+            }
+
+            // 2. Merge sales (preserve more advanced credit settlement & refund state)
+            val saleMap = linkedMapOf<String, SaleEntity>()
+            remote.sales.forEach { saleMap[it.id] = it }
+            local.sales.forEach { localSale ->
+                val remoteSale = saleMap[localSale.id]
+                saleMap[localSale.id] = if (remoteSale == null) {
+                    localSale
+                } else {
+                    pickMostAdvancedSale(localSale, remoteSale)
+                }
+            }
+
+            // 3. Merge stock logs (append-only union, newest first, max 500)
+            val stockLogMap = linkedMapOf<String, StockLogEntity>()
+            (remote.stockLogs + local.stockLogs).forEach { log ->
+                stockLogMap[log.id] = log
+            }
+            val mergedLogs = stockLogMap.values
+                .sortedByDescending { it.timestampMs }
+                .take(500)
+
+            // 4. Merge staff (respect tombstones, preserve at least 1 Admin)
+            val mergedDeletedStaff = mergeTombstones(local.deletedStaffIds, remote.deletedStaffIds, cutoff)
+            val staffMap = linkedMapOf<String, StaffEntity>()
+            (remote.staff + local.staff).forEach { member ->
+                val deletedAt = mergedDeletedStaff[member.id]
+                if (deletedAt != null && deletedAt >= member.createdAtMs) return@forEach
+                val existing = staffMap[member.id]
+                if (existing == null || member.createdAtMs >= existing.createdAtMs) {
+                    staffMap[member.id] = member
+                }
+            }
+            val mergedStaff = if (staffMap.values.any { it.role == "ADMIN" }) {
+                staffMap.values.toList()
+            } else {
+                local.staff.ifEmpty { remote.staff }
+            }
+
+            // 5. Merge store settings (latest updatedAtMs wins, always preserve local Bluetooth printer binding)
+            val localSettings = local.storeSettings
+            val remoteSettings = remote.storeSettings
+            val winningSettings = when {
+                localSettings == null -> remoteSettings
+                remoteSettings == null -> localSettings
+                remote.settingsUpdatedAtMs > local.settingsUpdatedAtMs -> remoteSettings.copy(
+                    bluetoothPrinterAddress = localSettings.bluetoothPrinterAddress,
+                    bluetoothPrinterName = localSettings.bluetoothPrinterName
+                )
+                else -> localSettings
+            }
+            val winningSettingsTs = maxOf(local.settingsUpdatedAtMs, remote.settingsUpdatedAtMs)
+
+            // 6. Merge held orders (respect tombstones)
+            val mergedDeletedHeld = mergeTombstones(local.deletedHeldOrderIds, remote.deletedHeldOrderIds, cutoff)
+            val heldMap = linkedMapOf<String, HeldOrderEntity>()
+            (remote.heldOrders + local.heldOrders).forEach { order ->
+                val deletedAt = mergedDeletedHeld[order.id]
+                if (deletedAt != null && deletedAt >= order.createdAtMs) return@forEach
+                val existing = heldMap[order.id]
+                if (existing == null || order.createdAtMs >= existing.createdAtMs) {
+                    heldMap[order.id] = order
+                }
+            }
+
+            // 7. Merge credit payments (append-only union by id, newest first)
+            val creditPaymentMap = linkedMapOf<String, CreditPaymentEntity>()
+            (remote.creditPayments + local.creditPayments).forEach { pay ->
+                creditPaymentMap[pay.id] = pay
+            }
+            val mergedCreditPayments = creditPaymentMap.values.sortedByDescending { it.timestampMs }
+
+            // 8. Merge credit customer profiles (latest updatedAtMs wins)
+            val creditCustomerMap = linkedMapOf<String, CreditCustomerEntity>()
+            (remote.creditCustomers + local.creditCustomers).forEach { cust ->
+                val existing = creditCustomerMap[cust.customerKey]
+                if (existing == null || cust.updatedAtMs >= existing.updatedAtMs) {
+                    creditCustomerMap[cust.customerKey] = cust
+                }
+            }
+
+            // 9. Merge shifts (prefer CLOSED over OPEN, then latest closedAtMs/openedAtMs)
+            val shiftMap = linkedMapOf<String, ShiftEntity>()
+            (remote.shifts + local.shifts).forEach { sh ->
+                val existing = shiftMap[sh.id]
+                if (existing == null) {
+                    shiftMap[sh.id] = sh
+                } else {
+                    val shClosed = sh.status == ShiftStatus.CLOSED.name
+                    val exClosed = existing.status == ShiftStatus.CLOSED.name
+                    val replace = when {
+                        shClosed && !exClosed -> true
+                        !shClosed && exClosed -> false
+                        else -> (sh.closedAtMs ?: sh.openedAtMs) >= (existing.closedAtMs ?: existing.openedAtMs)
+                    }
+                    if (replace) shiftMap[sh.id] = sh
+                }
+            }
+            val mergedShifts = shiftMap.values.sortedByDescending { it.openedAtMs }
+
+            // 10. Merge audit logs (append-only union by id, newest first, max 500)
+            val auditMap = linkedMapOf<String, AuditLogEntity>()
+            (remote.auditLogs + local.auditLogs).forEach { log ->
+                auditMap[log.id] = log
+            }
+            val mergedAuditLogs = auditMap.values
+                .sortedByDescending { it.timestampMs }
+                .take(500)
+
+            // 11. Merge loyalty members by normalized phoneKey (latest updatedAtMs wins, then higher visitsCount)
+            val loyaltyMap = linkedMapOf<String, LoyaltyMemberEntity>()
+            (remote.loyaltyMembers + local.loyaltyMembers).forEach { member ->
+                val existing = loyaltyMap[member.phoneKey]
+                if (existing == null ||
+                    member.updatedAtMs > existing.updatedAtMs ||
+                    (member.updatedAtMs == existing.updatedAtMs && member.visitsCount >= existing.visitsCount)
+                ) {
+                    loyaltyMap[member.phoneKey] = member
+                }
+            }
+            val mergedLoyalty = loyaltyMap.values.sortedByDescending { it.updatedAtMs }
+
+            return DriveSnapshot(
+                schemaVersion = 9,
+                updatedAtMs = nowMs,
+                settingsUpdatedAtMs = winningSettingsTs,
+                storeSettings = winningSettings,
+                staff = mergedStaff,
+                products = productMap.values.sortedBy { it.name.lowercase() },
+                sales = saleMap.values.sortedByDescending { it.timestampMs },
+                stockLogs = mergedLogs,
+                heldOrders = heldMap.values.sortedByDescending { it.createdAtMs },
+                deletedProductIds = mergedDeletedProducts,
+                deletedStaffIds = mergedDeletedStaff,
+                deletedHeldOrderIds = mergedDeletedHeld,
+                creditPayments = mergedCreditPayments,
+                creditCustomers = creditCustomerMap.values.sortedBy { it.name.lowercase() },
+                shifts = mergedShifts,
+                auditLogs = mergedAuditLogs,
+                loyaltyMembers = mergedLoyalty
+            )
+        }
+
+        private fun mergeTombstones(
+            local: Map<String, Long>,
+            remote: Map<String, Long>,
+            cutoffMs: Long
+        ): Map<String, Long> {
+            val out = linkedMapOf<String, Long>()
+            (remote.entries + local.entries).forEach { (id, ts) ->
+                if (ts >= cutoffMs) {
+                    val prev = out[id]
+                    if (prev == null || ts > prev) out[id] = ts
+                }
+            }
+            return out
+        }
+
+        private fun pickMostAdvancedSale(a: SaleEntity, b: SaleEntity): SaleEntity {
+            fun statusRank(s: String): Int = when (s) {
+                SaleStatus.REFUNDED.name -> 3
+                SaleStatus.PARTIAL_REFUND.name -> 2
+                else -> 1
+            }
+
+            fun creditRank(c: String): Int = when (c) {
+                CreditStatus.PAID.name -> 2
+                CreditStatus.UNPAID.name -> 1
+                else -> 0
+            }
+
+            fun withPreservedDueDate(winner: SaleEntity, loser: SaleEntity): SaleEntity =
+                if (winner.creditDueDateEpochMs == null && loser.creditDueDateEpochMs != null) {
+                    winner.copy(creditDueDateEpochMs = loser.creditDueDateEpochMs)
+                } else {
+                    winner
+                }
+
+            val aRank = statusRank(a.status)
+            val bRank = statusRank(b.status)
+            if (aRank != bRank) return if (aRank > bRank) withPreservedDueDate(a, b) else withPreservedDueDate(b, a)
+            if (a.refundedAmount != b.refundedAmount) {
+                return if (a.refundedAmount > b.refundedAmount) withPreservedDueDate(a, b) else withPreservedDueDate(b, a)
+            }
+
+            val aCred = creditRank(a.creditStatus)
+            val bCred = creditRank(b.creditStatus)
+            if (aCred != bCred) return if (aCred > bCred) withPreservedDueDate(a, b) else withPreservedDueDate(b, a)
+
+            if (a.creditPaidAmount != b.creditPaidAmount) {
+                return if (a.creditPaidAmount > b.creditPaidAmount) withPreservedDueDate(a, b) else withPreservedDueDate(b, a)
+            }
+
+            val aPaid = a.cashPaid + a.cardPaid
+            val bPaid = b.cashPaid + b.cardPaid
+            if (aPaid != bPaid) return if (aPaid > bPaid) withPreservedDueDate(a, b) else withPreservedDueDate(b, a)
+            return withPreservedDueDate(a, b)
+        }
+
+        fun serializeSnapshot(snapshot: DriveSnapshot): String {
+            val root = JSONObject().apply {
+                put("schemaVersion", snapshot.schemaVersion)
+                put("updatedAtMs", snapshot.updatedAtMs)
+                put("settingsUpdatedAtMs", snapshot.settingsUpdatedAtMs)
+                snapshot.storeSettings?.let { st ->
+                    put(
+                        "storeSettings",
+                        JSONObject().apply {
+                            put("storeName", st.storeName.take(120))
+                            put("storeAddress", st.storeAddress.take(250))
+                            put("storePhone", st.storePhone.take(40))
+                            put("trnNumber", st.trnNumber.take(60))
+                            put("currencyCode", st.currencyCode.take(10))
+                            put("vatPercent", st.vatPercent.coerceIn(0.0, 100.0))
+                            put("languageCode", st.languageCode.take(10))
+                            put("darkThemeMode", st.darkThemeMode)
+                            put("paperWidthMm", if (st.paperWidthMm == 80) 80 else 58)
+                            put("smsTemplate", st.smsTemplate.take(500))
+                            put("expiryMarkdownEnabled", st.expiryMarkdownEnabled)
+                            put("expiryMarkdownRulesJson", st.expiryMarkdownRulesJson.take(1000))
+                            put("expiryAutoCartDiscount", st.expiryAutoCartDiscount)
+                            put("qrWalletsJson", st.qrWalletsJson.take(800_000))
+                            put("dailyDigestEnabled", st.dailyDigestEnabled)
+                            put("dailyDigestHour", st.dailyDigestHour.coerceIn(0, 23))
+                            put("dailyDigestMinute", st.dailyDigestMinute.coerceIn(0, 59))
+                            put("loyaltyEnabled", st.loyaltyEnabled)
+                            put("loyaltyMode", if (st.loyaltyMode == "STAMPS") "STAMPS" else "POINTS")
+                            put("loyaltySpendPerUnit", st.loyaltySpendPerUnit.coerceAtLeast(0.01))
+                            put("loyaltyRewardThreshold", st.loyaltyRewardThreshold.coerceAtLeast(1.0))
+                            put("loyaltyRewardDiscount", st.loyaltyRewardDiscount.coerceAtLeast(0.0))
+                        }
+                    )
+                }
+                put(
+                    "staff",
+                    JSONArray().apply {
+                        snapshot.staff.forEach { s ->
+                            put(
+                                JSONObject().apply {
+                                    put("id", s.id)
+                                    put("name", s.name.take(80))
+                                    put("role", s.role)
+                                    put("pin", s.pin)
+                                    put("createdAtMs", s.createdAtMs)
+                                }
+                            )
+                        }
+                    }
+                )
+                put(
+                    "products",
+                    JSONArray().apply {
+                        snapshot.products.forEach { p ->
+                            put(
+                                JSONObject().apply {
+                                    put("id", p.id)
+                                    put("name", p.name.take(160))
+                                    put("sku", p.sku.take(64))
+                                    put("barcode", p.barcode.take(80))
+                                    put("category", p.category.take(60))
+                                    put("price", p.price.coerceAtLeast(0.0))
+                                    put("cost", p.cost.coerceAtLeast(0.0))
+                                    put("stock", p.stock.coerceAtLeast(0.0))
+                                    put("minStock", p.minStock.coerceAtLeast(0.0))
+                                    put("unit", p.unit.take(30))
+                                    p.expiryDateEpochMs?.let { put("expiryDateEpochMs", it) }
+                                    put("updatedAtMs", p.updatedAtMs)
+                                    p.photoBase64?.takeIf { it.isNotBlank() }?.let { put("photoBase64", it.take(120_000)) }
+                                }
+                            )
+                        }
+                    }
+                )
+                put(
+                    "sales",
+                    JSONArray().apply {
+                        snapshot.sales.forEach { s ->
+                            put(
+                                JSONObject().apply {
+                                    put("id", s.id)
+                                    put("receiptNumber", s.receiptNumber.take(60))
+                                    put("itemsJson", s.itemsJson)
+                                    put("subtotal", s.subtotal.coerceAtLeast(0.0))
+                                    put("itemDiscountsTotal", s.itemDiscountsTotal.coerceAtLeast(0.0))
+                                    put("orderDiscountType", s.orderDiscountType)
+                                    put("orderDiscountValue", s.orderDiscountValue.coerceAtLeast(0.0))
+                                    put("orderDiscountAmount", s.orderDiscountAmount.coerceAtLeast(0.0))
+                                    put("vatRate", s.vatRate.coerceIn(0.0, 100.0))
+                                    put("vatAmount", s.vatAmount.coerceAtLeast(0.0))
+                                    put("total", s.total.coerceAtLeast(0.0))
+                                    put("paymentMethod", s.paymentMethod)
+                                    put("cashPaid", s.cashPaid.coerceAtLeast(0.0))
+                                    put("cardPaid", s.cardPaid.coerceAtLeast(0.0))
+                                    put("creditAmount", s.creditAmount.coerceAtLeast(0.0))
+                                    put("creditStatus", s.creditStatus)
+                                    s.customerName?.let { put("customerName", it.take(120)) }
+                                    s.customerPhone?.let { put("customerPhone", it.take(40)) }
+                                    put("cashierName", s.cashierName.take(80))
+                                    put("status", s.status)
+                                    put("refundedAmount", s.refundedAmount.coerceAtLeast(0.0))
+                                    put("timestampMs", s.timestampMs)
+                                    s.notes?.let { put("notes", it.take(300)) }
+                                    put("totalCost", s.totalCost.coerceAtLeast(0.0))
+                                    s.creditDueDateEpochMs?.let { put("creditDueDateEpochMs", it) }
+                                    put("creditPaidAmount", s.creditPaidAmount.coerceAtLeast(0.0))
+                                    put("qrPaid", s.qrPaid.coerceAtLeast(0.0))
+                                    s.qrWalletName?.let { put("qrWalletName", it.take(60)) }
+                                    s.loyaltyPhone?.let { put("loyaltyPhone", it.take(40)) }
+                                    put("loyaltyEarned", s.loyaltyEarned.coerceAtLeast(0.0))
+                                    put("loyaltyRedeemed", s.loyaltyRedeemed.coerceAtLeast(0.0))
+                                    put("loyaltyDiscountAmount", s.loyaltyDiscountAmount.coerceAtLeast(0.0))
+                                    s.loyaltyBalanceAfter?.let { put("loyaltyBalanceAfter", it.coerceAtLeast(0.0)) }
+                                }
+                            )
+                        }
+                    }
+                )
+                put(
+                    "stockLogs",
+                    JSONArray().apply {
+                        snapshot.stockLogs.take(500).forEach { l ->
+                            put(
+                                JSONObject().apply {
+                                    put("id", l.id)
+                                    put("productId", l.productId)
+                                    put("productName", l.productName.take(160))
+                                    put("delta", l.delta)
+                                    put("newStock", l.newStock.coerceAtLeast(0.0))
+                                    put("reason", l.reason.take(120))
+                                    put("staffName", l.staffName.take(80))
+                                    put("timestampMs", l.timestampMs)
+                                }
+                            )
+                        }
+                    }
+                )
+                put(
+                    "heldOrders",
+                    JSONArray().apply {
+                        snapshot.heldOrders.forEach { h ->
+                            put(
+                                JSONObject().apply {
+                                    put("id", h.id)
+                                    put("label", h.label.take(100))
+                                    put("itemsJson", h.itemsJson)
+                                    put("orderDiscountType", h.orderDiscountType)
+                                    put("orderDiscountValue", h.orderDiscountValue.coerceAtLeast(0.0))
+                                    put("createdAtMs", h.createdAtMs)
+                                }
+                            )
+                        }
+                    }
+                )
+                put(
+                    "deletedProductIds",
+                    JSONObject().apply {
+                        snapshot.deletedProductIds.forEach { (k, v) -> put(k, v) }
+                    }
+                )
+                put(
+                    "deletedStaffIds",
+                    JSONObject().apply {
+                        snapshot.deletedStaffIds.forEach { (k, v) -> put(k, v) }
+                    }
+                )
+                put(
+                    "deletedHeldOrderIds",
+                    JSONObject().apply {
+                        snapshot.deletedHeldOrderIds.forEach { (k, v) -> put(k, v) }
+                    }
+                )
+                put(
+                    "creditPayments",
+                    JSONArray().apply {
+                        snapshot.creditPayments.forEach { p ->
+                            put(
+                                JSONObject().apply {
+                                    put("id", p.id)
+                                    put("saleId", p.saleId)
+                                    put("customerKey", p.customerKey.take(160))
+                                    put("customerName", p.customerName.take(120))
+                                    put("customerPhone", p.customerPhone.take(40))
+                                    put("amount", p.amount.coerceAtLeast(0.0))
+                                    put("paymentMethod", p.paymentMethod)
+                                    put("cashierName", p.cashierName.take(80))
+                                    p.notes?.let { put("notes", it.take(300)) }
+                                    put("timestampMs", p.timestampMs)
+                                }
+                            )
+                        }
+                    }
+                )
+                put(
+                    "creditCustomers",
+                    JSONArray().apply {
+                        snapshot.creditCustomers.forEach { c ->
+                            put(
+                                JSONObject().apply {
+                                    put("customerKey", c.customerKey.take(160))
+                                    put("name", c.name.take(120))
+                                    put("phone", c.phone.take(40))
+                                    c.creditLimit?.let { put("creditLimit", it.coerceAtLeast(0.0)) }
+                                    put("blockWhenExceeded", c.blockWhenExceeded)
+                                    put("updatedAtMs", c.updatedAtMs)
+                                }
+                            )
+                        }
+                    }
+                )
+                put(
+                    "shifts",
+                    JSONArray().apply {
+                        snapshot.shifts.forEach { sh ->
+                            put(
+                                JSONObject().apply {
+                                    put("id", sh.id)
+                                    put("openedBy", sh.openedBy.take(80))
+                                    sh.closedBy?.let { put("closedBy", it.take(80)) }
+                                    put("openedAtMs", sh.openedAtMs)
+                                    sh.closedAtMs?.let { put("closedAtMs", it) }
+                                    put("openingCash", sh.openingCash.coerceAtLeast(0.0))
+                                    sh.expectedCash?.let { put("expectedCash", it.coerceAtLeast(0.0)) }
+                                    sh.countedCash?.let { put("countedCash", it.coerceAtLeast(0.0)) }
+                                    sh.variance?.let { put("variance", it) }
+                                    put("status", sh.status)
+                                    sh.notes?.let { put("notes", it.take(300)) }
+                                }
+                            )
+                        }
+                    }
+                )
+                put(
+                    "auditLogs",
+                    JSONArray().apply {
+                        snapshot.auditLogs.take(500).forEach { log ->
+                            put(
+                                JSONObject().apply {
+                                    put("id", log.id)
+                                    put("actionType", log.actionType)
+                                    put("entityId", log.entityId.take(128))
+                                    put("summary", log.summary.take(160))
+                                    put("details", log.details.take(300))
+                                    log.amountDelta?.let { put("amountDelta", it) }
+                                    put("cashierName", log.cashierName.take(80))
+                                    put("timestampMs", log.timestampMs)
+                                }
+                            )
+                        }
+                    }
+                )
+                put(
+                    "loyaltyMembers",
+                    JSONArray().apply {
+                        snapshot.loyaltyMembers.forEach { m ->
+                            put(
+                                JSONObject().apply {
+                                    put("phoneKey", m.phoneKey.take(32))
+                                    put("displayPhone", m.displayPhone.take(40))
+                                    put("customerName", m.customerName.take(80))
+                                    put("pointsBalance", m.pointsBalance.coerceAtLeast(0.0))
+                                    put("lifetimeEarned", m.lifetimeEarned.coerceAtLeast(0.0))
+                                    put("lifetimeRedeemed", m.lifetimeRedeemed.coerceAtLeast(0.0))
+                                    put("visitsCount", m.visitsCount.coerceAtLeast(0))
+                                    put("updatedAtMs", m.updatedAtMs)
+                                }
+                            )
+                        }
+                    }
+                )
+            }
+            return root.toString()
+        }
+
+        fun parseSnapshot(rawJson: String): DriveSnapshot? {
+            return try {
+                val root = JSONObject(rawJson)
+                val settingsObj = root.optJSONObject("storeSettings")
+                val settings = settingsObj?.let { s ->
+                    StoreSettingsEntity(
+                        id = "default",
+                        storeName = s.optString("storeName", "SwiftPOS Store").ifBlank { "SwiftPOS Store" }.take(120),
+                        storeAddress = s.optString("storeAddress", "").take(250),
+                        storePhone = s.optString("storePhone", "").take(40),
+                        trnNumber = s.optString("trnNumber", "").take(60),
+                        currencyCode = s.optString("currencyCode", "AED").ifBlank { "AED" }.take(10),
+                        vatPercent = s.optDouble("vatPercent", 5.0).coerceIn(0.0, 100.0),
+                        languageCode = s.optString("languageCode", "en").ifBlank { "en" }.take(10),
+                        darkThemeMode = s.optString("darkThemeMode", "SYSTEM")
+                            .takeIf { it in listOf("SYSTEM", "LIGHT", "DARK") } ?: "SYSTEM",
+                        paperWidthMm = if (s.optInt("paperWidthMm", 58) == 80) 80 else 58,
+                        smsTemplate = s.optString("smsTemplate", StoreSettingsEntity().smsTemplate)
+                            .ifBlank { StoreSettingsEntity().smsTemplate }.take(500),
+                        expiryMarkdownEnabled = s.optBoolean("expiryMarkdownEnabled", true),
+                        expiryMarkdownRulesJson = com.example.data.model.ExpiryMarkdownRule.toJsonString(
+                            com.example.data.model.ExpiryMarkdownRule.parseRulesJson(
+                                s.optString("expiryMarkdownRulesJson", com.example.data.model.ExpiryMarkdownRule.DEFAULT_RULES_JSON)
+                            )
+                        ),
+                        expiryAutoCartDiscount = s.optBoolean("expiryAutoCartDiscount", true),
+                        qrWalletsJson = com.example.data.model.QrWalletConfig.toJsonString(
+                            com.example.data.model.QrWalletConfig.parseListJson(
+                                s.optString("qrWalletsJson", "[]")
+                            )
+                        ),
+                        dailyDigestEnabled = s.optBoolean("dailyDigestEnabled", false),
+                        dailyDigestHour = s.optInt("dailyDigestHour", 20).coerceIn(0, 23),
+                        dailyDigestMinute = s.optInt("dailyDigestMinute", 0).coerceIn(0, 59),
+                        loyaltyEnabled = s.optBoolean("loyaltyEnabled", false),
+                        loyaltyMode = if (s.optString("loyaltyMode", "POINTS") == "STAMPS") "STAMPS" else "POINTS",
+                        loyaltySpendPerUnit = s.optDouble("loyaltySpendPerUnit", 10.0)
+                            .takeIf { !it.isNaN() && it > 0.0 } ?: 10.0,
+                        loyaltyRewardThreshold = s.optDouble("loyaltyRewardThreshold", 10.0)
+                            .takeIf { !it.isNaN() && it >= 1.0 } ?: 10.0,
+                        loyaltyRewardDiscount = s.optDouble("loyaltyRewardDiscount", 5.0)
+                            .takeIf { !it.isNaN() && it >= 0.0 } ?: 5.0
+                    )
+                }
+
+                val staffList = buildList {
+                    val arr = root.optJSONArray("staff") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val id = o.optString("id").trim()
+                        val name = o.optString("name").trim()
+                        val pin = o.optString("pin").trim()
+                        if (id.isNotBlank() && name.isNotBlank() && pin.length in 4..6 && pin.all(Char::isDigit)) {
+                            add(
+                                StaffEntity(
+                                    id = id.take(80),
+                                    name = name.take(80),
+                                    role = if (o.optString("role") == "ADMIN") "ADMIN" else "CASHIER",
+                                    pin = pin,
+                                    createdAtMs = o.optLong("createdAtMs", 0L).coerceAtLeast(0L)
+                                )
+                            )
+                        }
+                    }
+                }
+
+                val productList = buildList {
+                    val arr = root.optJSONArray("products") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val id = o.optString("id").trim()
+                        val name = o.optString("name").trim()
+                        if (id.isBlank() || name.isBlank()) continue
+                        add(
+                            ProductEntity(
+                                id = id.take(128),
+                                name = name.take(160),
+                                sku = o.optString("sku", "").take(64),
+                                barcode = o.optString("barcode", "").take(80),
+                                category = o.optString("category", "General").ifBlank { "General" }.take(60),
+                                price = o.optDouble("price", 0.0).coerceAtLeast(0.0),
+                                cost = o.optDouble("cost", 0.0).coerceAtLeast(0.0),
+                                stock = o.optDouble("stock", 0.0).coerceAtLeast(0.0),
+                                minStock = o.optDouble("minStock", 5.0).coerceAtLeast(0.0),
+                                unit = o.optString("unit", "PCs").ifBlank { "PCs" }.take(30),
+                                expiryDateEpochMs = if (o.has("expiryDateEpochMs") && !o.isNull("expiryDateEpochMs")) {
+                                    o.optLong("expiryDateEpochMs")
+                                } else null,
+                                updatedAtMs = o.optLong("updatedAtMs", 0L).coerceAtLeast(0L),
+                                photoBase64 = o.optString("photoBase64", "").takeIf { it.isNotBlank() }?.take(120_000)
+                            )
+                        )
+                    }
+                }
+
+                val salesList = buildList {
+                    val arr = root.optJSONArray("sales") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val id = o.optString("id").trim()
+                        if (id.isBlank()) continue
+                        val itemsJson = o.optString("itemsJson", "[]")
+                        // Validate line items JSON safely (preserves unitCost snapshots and handles v1 items without unitCost)
+                        val parsedLineItems = SaleLineItem.listFromJsonString(itemsJson)
+                        val validatedItems = SaleLineItem.listToJsonString(parsedLineItems)
+                        val fallbackCost = parsedLineItems.sumOf { (it.unitCost ?: 0.0).coerceAtLeast(0.0) * it.quantity }
+                        val parsedTotalCost = if (o.has("totalCost") && !o.isNull("totalCost")) {
+                            o.optDouble("totalCost", fallbackCost).takeIf { !it.isNaN() }?.coerceAtLeast(0.0) ?: fallbackCost
+                        } else {
+                            fallbackCost
+                        }
+                        add(
+                            SaleEntity(
+                                id = id.take(128),
+                                receiptNumber = o.optString("receiptNumber", id).take(60),
+                                itemsJson = validatedItems,
+                                subtotal = o.optDouble("subtotal", 0.0).coerceAtLeast(0.0),
+                                itemDiscountsTotal = o.optDouble("itemDiscountsTotal", 0.0).coerceAtLeast(0.0),
+                                orderDiscountType = o.optString("orderDiscountType", "NONE"),
+                                orderDiscountValue = o.optDouble("orderDiscountValue", 0.0).coerceAtLeast(0.0),
+                                orderDiscountAmount = o.optDouble("orderDiscountAmount", 0.0).coerceAtLeast(0.0),
+                                vatRate = o.optDouble("vatRate", 0.0).coerceIn(0.0, 100.0),
+                                vatAmount = o.optDouble("vatAmount", 0.0).coerceAtLeast(0.0),
+                                total = o.optDouble("total", 0.0).coerceAtLeast(0.0),
+                                paymentMethod = o.optString("paymentMethod", "CASH"),
+                                cashPaid = o.optDouble("cashPaid", 0.0).coerceAtLeast(0.0),
+                                cardPaid = o.optDouble("cardPaid", 0.0).coerceAtLeast(0.0),
+                                creditAmount = o.optDouble("creditAmount", 0.0).coerceAtLeast(0.0),
+                                creditStatus = o.optString("creditStatus", "NONE"),
+                                customerName = o.optString("customerName", "").takeIf { it.isNotBlank() }?.take(120),
+                                customerPhone = o.optString("customerPhone", "").takeIf { it.isNotBlank() }?.take(40),
+                                cashierName = o.optString("cashierName", "Staff").ifBlank { "Staff" }.take(80),
+                                status = o.optString("status", "COMPLETED"),
+                                refundedAmount = o.optDouble("refundedAmount", 0.0).coerceAtLeast(0.0),
+                                timestampMs = o.optLong("timestampMs", 0L).coerceAtLeast(0L),
+                                notes = o.optString("notes", "").takeIf { it.isNotBlank() }?.take(300),
+                                totalCost = parsedTotalCost,
+                                creditDueDateEpochMs = if (o.has("creditDueDateEpochMs") && !o.isNull("creditDueDateEpochMs")) {
+                                    o.optLong("creditDueDateEpochMs")
+                                } else null,
+                                creditPaidAmount = o.optDouble("creditPaidAmount", 0.0)
+                                    .takeIf { !it.isNaN() }?.coerceAtLeast(0.0) ?: 0.0,
+                                qrPaid = o.optDouble("qrPaid", 0.0)
+                                    .takeIf { !it.isNaN() }?.coerceAtLeast(0.0) ?: 0.0,
+                                qrWalletName = o.optString("qrWalletName", "").takeIf { it.isNotBlank() }?.take(60),
+                                loyaltyPhone = o.optString("loyaltyPhone", "").takeIf { it.isNotBlank() }?.take(40),
+                                loyaltyEarned = o.optDouble("loyaltyEarned", 0.0)
+                                    .takeIf { !it.isNaN() }?.coerceAtLeast(0.0) ?: 0.0,
+                                loyaltyRedeemed = o.optDouble("loyaltyRedeemed", 0.0)
+                                    .takeIf { !it.isNaN() }?.coerceAtLeast(0.0) ?: 0.0,
+                                loyaltyDiscountAmount = o.optDouble("loyaltyDiscountAmount", 0.0)
+                                    .takeIf { !it.isNaN() }?.coerceAtLeast(0.0) ?: 0.0,
+                                loyaltyBalanceAfter = if (o.has("loyaltyBalanceAfter") && !o.isNull("loyaltyBalanceAfter")) {
+                                    o.optDouble("loyaltyBalanceAfter", 0.0).takeIf { !it.isNaN() }?.coerceAtLeast(0.0)
+                                } else null
+                            )
+                        )
+                    }
+                }
+
+                val stockLogsList = buildList {
+                    val arr = root.optJSONArray("stockLogs") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val id = o.optString("id").trim()
+                        if (id.isBlank()) continue
+                        add(
+                            StockLogEntity(
+                                id = id.take(128),
+                                productId = o.optString("productId", "").take(128),
+                                productName = o.optString("productName", "Product").take(160),
+                                delta = o.optDouble("delta", 0.0),
+                                newStock = o.optDouble("newStock", 0.0).coerceAtLeast(0.0),
+                                reason = o.optString("reason", "Adjustment").take(120),
+                                staffName = o.optString("staffName", "Staff").take(80),
+                                timestampMs = o.optLong("timestampMs", 0L).coerceAtLeast(0L)
+                            )
+                        )
+                    }
+                }
+
+                val heldOrdersList = buildList {
+                    val arr = root.optJSONArray("heldOrders") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val id = o.optString("id").trim()
+                        if (id.isBlank()) continue
+                        add(
+                            HeldOrderEntity(
+                                id = id.take(80),
+                                label = o.optString("label", "Held Order").take(100),
+                                itemsJson = o.optString("itemsJson", "[]"),
+                                orderDiscountType = o.optString("orderDiscountType", "NONE"),
+                                orderDiscountValue = o.optDouble("orderDiscountValue", 0.0).coerceAtLeast(0.0),
+                                createdAtMs = o.optLong("createdAtMs", 0L).coerceAtLeast(0L)
+                            )
+                        )
+                    }
+                }
+
+                fun parseTombstones(obj: JSONObject?): Map<String, Long> {
+                    if (obj == null) return emptyMap()
+                    val map = linkedMapOf<String, Long>()
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        map[k] = obj.optLong(k, 0L)
+                    }
+                    return map
+                }
+
+                val creditPaymentsList = buildList {
+                    val arr = root.optJSONArray("creditPayments") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val id = o.optString("id").trim()
+                        val saleId = o.optString("saleId").trim()
+                        if (id.isBlank() || saleId.isBlank()) continue
+                        add(
+                            CreditPaymentEntity(
+                                id = id.take(128),
+                                saleId = saleId.take(128),
+                                customerKey = o.optString("customerKey", "").take(160),
+                                customerName = o.optString("customerName", "").take(120),
+                                customerPhone = o.optString("customerPhone", "").take(40),
+                                amount = o.optDouble("amount", 0.0).takeIf { !it.isNaN() }?.coerceAtLeast(0.0) ?: 0.0,
+                                paymentMethod = if (o.optString("paymentMethod") == "CARD") "CARD" else "CASH",
+                                cashierName = o.optString("cashierName", "Staff").ifBlank { "Staff" }.take(80),
+                                notes = o.optString("notes", "").takeIf { it.isNotBlank() }?.take(300),
+                                timestampMs = o.optLong("timestampMs", 0L).coerceAtLeast(0L)
+                            )
+                        )
+                    }
+                }
+
+                val creditCustomersList = buildList {
+                    val arr = root.optJSONArray("creditCustomers") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val key = o.optString("customerKey").trim()
+                        if (key.isBlank()) continue
+                        val limit = if (o.has("creditLimit") && !o.isNull("creditLimit")) {
+                            o.optDouble("creditLimit", 0.0).takeIf { !it.isNaN() && it > 0.0 }
+                        } else null
+                        add(
+                            CreditCustomerEntity(
+                                customerKey = key.take(160),
+                                name = o.optString("name", "").take(120),
+                                phone = o.optString("phone", "").take(40),
+                                creditLimit = limit,
+                                blockWhenExceeded = o.optBoolean("blockWhenExceeded", false),
+                                updatedAtMs = o.optLong("updatedAtMs", 0L).coerceAtLeast(0L)
+                            )
+                        )
+                    }
+                }
+
+                val shiftsList = buildList {
+                    val arr = root.optJSONArray("shifts") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val id = o.optString("id").trim()
+                        if (id.isBlank()) continue
+                        add(
+                            ShiftEntity(
+                                id = id.take(128),
+                                openedBy = o.optString("openedBy", "Staff").ifBlank { "Staff" }.take(80),
+                                closedBy = o.optString("closedBy", "").takeIf { it.isNotBlank() }?.take(80),
+                                openedAtMs = o.optLong("openedAtMs", 0L).coerceAtLeast(0L),
+                                closedAtMs = if (o.has("closedAtMs") && !o.isNull("closedAtMs")) o.optLong("closedAtMs") else null,
+                                openingCash = o.optDouble("openingCash", 0.0).takeIf { !it.isNaN() }?.coerceAtLeast(0.0) ?: 0.0,
+                                expectedCash = if (o.has("expectedCash") && !o.isNull("expectedCash")) {
+                                    o.optDouble("expectedCash", 0.0).takeIf { !it.isNaN() }?.coerceAtLeast(0.0)
+                                } else null,
+                                countedCash = if (o.has("countedCash") && !o.isNull("countedCash")) {
+                                    o.optDouble("countedCash", 0.0).takeIf { !it.isNaN() }?.coerceAtLeast(0.0)
+                                } else null,
+                                variance = if (o.has("variance") && !o.isNull("variance")) {
+                                    o.optDouble("variance", 0.0).takeIf { !it.isNaN() }
+                                } else null,
+                                status = if (o.optString("status") == ShiftStatus.CLOSED.name) ShiftStatus.CLOSED.name else ShiftStatus.OPEN.name,
+                                notes = o.optString("notes", "").takeIf { it.isNotBlank() }?.take(300)
+                            )
+                        )
+                    }
+                }
+
+                val auditLogsList = buildList {
+                    val arr = root.optJSONArray("auditLogs") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val id = o.optString("id").trim()
+                        if (id.isBlank()) continue
+                        add(
+                            AuditLogEntity(
+                                id = id.take(128),
+                                actionType = o.optString("actionType", "VOID").take(40),
+                                entityId = o.optString("entityId", "").take(128),
+                                summary = o.optString("summary", "").take(160),
+                                details = o.optString("details", "").take(300),
+                                amountDelta = if (o.has("amountDelta") && !o.isNull("amountDelta")) {
+                                    o.optDouble("amountDelta", 0.0).takeIf { !it.isNaN() }
+                                } else null,
+                                cashierName = o.optString("cashierName", "Staff").ifBlank { "Staff" }.take(80),
+                                timestampMs = o.optLong("timestampMs", 0L).coerceAtLeast(0L)
+                            )
+                        )
+                    }
+                }
+
+                val loyaltyMembersList = buildList {
+                    val arr = root.optJSONArray("loyaltyMembers") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val phoneKey = o.optString("phoneKey").trim()
+                        if (phoneKey.isBlank()) continue
+                        add(
+                            LoyaltyMemberEntity(
+                                phoneKey = phoneKey.take(32),
+                                displayPhone = o.optString("displayPhone", phoneKey).ifBlank { phoneKey }.take(40),
+                                customerName = o.optString("customerName", "").take(80),
+                                pointsBalance = o.optDouble("pointsBalance", 0.0)
+                                    .takeIf { !it.isNaN() }?.coerceAtLeast(0.0) ?: 0.0,
+                                lifetimeEarned = o.optDouble("lifetimeEarned", 0.0)
+                                    .takeIf { !it.isNaN() }?.coerceAtLeast(0.0) ?: 0.0,
+                                lifetimeRedeemed = o.optDouble("lifetimeRedeemed", 0.0)
+                                    .takeIf { !it.isNaN() }?.coerceAtLeast(0.0) ?: 0.0,
+                                visitsCount = o.optInt("visitsCount", 0).coerceAtLeast(0),
+                                updatedAtMs = o.optLong("updatedAtMs", 0L).coerceAtLeast(0L)
+                            )
+                        )
+                    }
+                }
+
+                DriveSnapshot(
+                    schemaVersion = root.optInt("schemaVersion", 1),
+                    updatedAtMs = root.optLong("updatedAtMs", 0L),
+                    settingsUpdatedAtMs = root.optLong("settingsUpdatedAtMs", root.optLong("updatedAtMs", 0L)),
+                    storeSettings = settings,
+                    staff = staffList,
+                    products = productList,
+                    sales = salesList,
+                    stockLogs = stockLogsList,
+                    heldOrders = heldOrdersList,
+                    deletedProductIds = parseTombstones(root.optJSONObject("deletedProductIds")),
+                    deletedStaffIds = parseTombstones(root.optJSONObject("deletedStaffIds")),
+                    deletedHeldOrderIds = parseTombstones(root.optJSONObject("deletedHeldOrderIds")),
+                    creditPayments = creditPaymentsList,
+                    creditCustomers = creditCustomersList,
+                    shifts = shiftsList,
+                    auditLogs = auditLogsList,
+                    loyaltyMembers = loyaltyMembersList
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+}

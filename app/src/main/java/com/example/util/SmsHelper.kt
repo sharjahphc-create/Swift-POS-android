@@ -44,18 +44,49 @@ object SmsHelper {
 
     fun buildCreditNoticeForSale(
         settings: StoreSettingsEntity,
-        sale: SaleEntity
+        sale: SaleEntity,
+        nowMs: Long = System.currentTimeMillis()
     ): String {
         val itemsSummary = sale.parsedItems.joinToString(", ") {
             "${it.name} (${formatQuantity(it.quantity)} ${it.unit})"
         }.take(240)
-        val unpaid = (sale.creditAmount - sale.refundedAmount).coerceAtLeast(0.0)
+        val unpaid = sale.remainingCreditBalance
         val formattedAmount = SupportedLocales.formatMoney(unpaid, settings.currencyCode)
-        return settings.smsTemplate
+        val base = settings.smsTemplate
             .replace("{store}", settings.storeName)
             .replace("{receipt}", sale.receiptNumber)
             .replace("{items}", itemsSummary)
             .replace("{amount}", formattedAmount)
+        val dueMs = sale.creditDueDateEpochMs
+        return if (dueMs != null && unpaid > 0.005) {
+            val dateFmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+            val dueStr = dateFmt.format(java.util.Date(dueMs))
+            val overdueTag = if (sale.isCreditOverdue(nowMs)) " (OVERDUE)" else ""
+            "$base Due: $dueStr$overdueTag."
+        } else {
+            base
+        }
+    }
+
+    fun buildOverdueCustomerReminder(
+        settings: StoreSettingsEntity,
+        customerName: String,
+        unpaidBalance: Double,
+        overdueAmount: Double,
+        earliestDueDateMs: Long?
+    ): String {
+        val totalFmt = SupportedLocales.formatMoney(unpaidBalance, settings.currencyCode)
+        val overdueFmt = SupportedLocales.formatMoney(overdueAmount, settings.currencyCode)
+        val dueSuffix = if (earliestDueDateMs != null) {
+            val dateFmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+            " (due ${dateFmt.format(java.util.Date(earliestDueDateMs))})"
+        } else ""
+        val greeting = if (customerName.isNotBlank()) "Hi $customerName, " else "Hello, "
+        return if (overdueAmount > 0.005) {
+            "${greeting}friendly reminder from ${settings.storeName}: your credit balance is $totalFmt, with $overdueFmt overdue$dueSuffix. Please settle at your earliest convenience. Thank you!"
+        } else {
+            "${greeting}friendly reminder from ${settings.storeName}: your current credit balance is $totalFmt. Thank you!"
+        }
     }
 
     fun hasSendSmsPermission(context: Context): Boolean {

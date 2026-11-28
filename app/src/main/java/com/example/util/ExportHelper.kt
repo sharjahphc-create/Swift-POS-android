@@ -17,10 +17,14 @@ import android.print.PrintDocumentAdapter
 import android.print.PrintDocumentInfo
 import android.print.PrintManager
 import androidx.core.content.FileProvider
+import com.example.data.local.AuditLogEntity
 import com.example.data.local.ProductEntity
 import com.example.data.local.SaleEntity
 import com.example.data.local.StoreSettingsEntity
 import com.example.data.model.CreditCustomerSummary
+import com.example.data.model.CustomerLedgerEntry
+import com.example.data.model.LedgerEntryType
+import com.example.data.model.ZReportSummary
 import com.example.i18n.SupportedLocales
 import java.io.BufferedReader
 import java.io.File
@@ -89,20 +93,47 @@ object ExportHelper {
         BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8)).use { reader ->
             val lines = reader.readLines().filter { it.isNotBlank() }
             if (lines.isEmpty()) return emptyList()
-            val startIdx = if (lines.first().lowercase(Locale.US).contains("name")) 1 else 0
+            val firstCols = splitCsvLine(lines.first()).map { it.trim().lowercase(Locale.US) }
+            val hasHeader = firstCols.any { it == "name" || it == "product name" || it == "product" }
+            val headerMap = if (hasHeader) {
+                firstCols.withIndex().associate { (idx, col) -> col to idx }
+            } else {
+                emptyMap()
+            }
+
+            fun colIndex(vararg names: String, defaultIdx: Int): Int {
+                for (n in names) {
+                    headerMap[n]?.let { return it }
+                }
+                return if (hasHeader) -1 else defaultIdx
+            }
+
+            val nameIdx = colIndex("name", "product name", "product", defaultIdx = 0)
+            val skuIdx = colIndex("sku", defaultIdx = 1)
+            val barcodeIdx = colIndex("barcode", "ean", "upc", defaultIdx = 2)
+            val categoryIdx = colIndex("category", defaultIdx = 3)
+            val priceIdx = colIndex("price", "selling price", "unit price", defaultIdx = 4)
+            val costIdx = colIndex("cost", "cost price", "unit cost", "puhunan", defaultIdx = 5)
+            val stockIdx = colIndex("stock", "qty", "quantity", defaultIdx = 6)
+            val minStockIdx = colIndex("minstock", "min stock", "min_stock", "min alert", defaultIdx = 7)
+            val unitIdx = colIndex("unit", defaultIdx = 8)
+            val expiryIdx = colIndex("expiry", "expiry date", "expiration", defaultIdx = 9)
+
+            val startIdx = if (hasHeader) 1 else 0
             for (i in startIdx until lines.size) {
                 val cols = splitCsvLine(lines[i])
-                if (cols.isEmpty() || cols[0].isBlank()) continue
-                val name = cols.getOrNull(0)?.trim().orEmpty()
-                val sku = cols.getOrNull(1)?.trim().orEmpty()
-                val barcode = cols.getOrNull(2)?.trim().orEmpty()
-                val category = cols.getOrNull(3)?.trim().orEmpty().ifBlank { "General" }
-                val price = cols.getOrNull(4)?.trim()?.toDoubleOrNull() ?: 0.0
-                val cost = cols.getOrNull(5)?.trim()?.toDoubleOrNull() ?: 0.0
-                val stock = cols.getOrNull(6)?.trim()?.toDoubleOrNull() ?: 0.0
-                val minStock = cols.getOrNull(7)?.trim()?.toDoubleOrNull() ?: 5.0
-                val unit = cols.getOrNull(8)?.trim().orEmpty().ifBlank { "PCs" }
-                val expiryRaw = cols.getOrNull(9)?.trim().orEmpty()
+                fun cell(idx: Int): String = if (idx in cols.indices) cols[idx].trim() else ""
+                val name = cell(nameIdx)
+                if (name.isBlank()) continue
+                val sku = cell(skuIdx)
+                val barcode = cell(barcodeIdx)
+                val category = cell(categoryIdx).ifBlank { "General" }
+                val price = cell(priceIdx).toDoubleOrNull() ?: 0.0
+                val cost = cell(costIdx).toDoubleOrNull() ?: 0.0
+                val stock = cell(stockIdx).toDoubleOrNull() ?: 0.0
+                val minStock = cell(minStockIdx).toDoubleOrNull() ?: 5.0
+                val unit = cell(unitIdx).ifBlank { "PCs" }
+                val expiryRaw = cell(expiryIdx)
                 val expiryMs = if (expiryRaw.isNotBlank()) {
                     try {
                         dateFmt.parse(expiryRaw)?.time
@@ -384,19 +415,31 @@ object ExportHelper {
     }
 
     fun salesTableData(sales: List<SaleEntity>): Pair<List<String>, List<List<String>>> {
-        val headers = listOf("Receipt #", "Date", "Cashier", "Customer", "Payment", "Status", "Credit", "Subtotal", "VAT", "Total", "Refunded")
+        val headers = listOf("Receipt #", "Date", "Cashier", "Customer", "Payment", "Status", "Credit", "Subtotal", "VAT", "Total", "Cost", "Gross Profit", "Refunded")
         val rows = sales.map { s ->
+            val profitBreakdown = com.example.data.model.PosCalculations.calculateSaleProfit(
+                items = s.parsedItems,
+                orderDiscountAmount = s.orderDiscountAmount,
+                saleTotalCostFallback = s.totalCost
+            )
+            val paymentLabel = if (s.paymentMethod == "QR_EWALLET") {
+                "QR E-Wallet (${s.qrWalletName ?: "QR"})"
+            } else {
+                s.paymentMethod
+            }
             listOf(
                 s.receiptNumber,
                 dateTimeFmt.format(Date(s.timestampMs)),
                 s.cashierName,
                 s.customerName.orEmpty(),
-                s.paymentMethod,
+                paymentLabel,
                 s.status,
                 s.creditStatus,
                 String.format(Locale.US, "%.2f", s.subtotal),
                 String.format(Locale.US, "%.2f", s.vatAmount),
                 String.format(Locale.US, "%.2f", s.total),
+                String.format(Locale.US, "%.2f", profitBreakdown.netCost),
+                String.format(Locale.US, "%.2f", profitBreakdown.grossProfit),
                 String.format(Locale.US, "%.2f", s.refundedAmount)
             )
         }
@@ -419,12 +462,110 @@ object ExportHelper {
         return headers to rows
     }
 
+    fun customerLedgerTableData(
+        entries: List<CustomerLedgerEntry>,
+        currencyCode: String
+    ): Pair<List<String>, List<List<String>>> {
+        val headers = listOf("Date", "Type", "Ref", "Details", "Charge", "Payment", "Balance")
+        val rows = entries.map { e ->
+            val typeLabel = when (e.type) {
+                LedgerEntryType.CREDIT_SALE -> if (e.isOverdue) "CREDIT (OVERDUE)" else "CREDIT"
+                LedgerEntryType.PAYMENT -> "PAYMENT"
+                LedgerEntryType.REFUND -> "REFUND"
+            }
+            val dueSuffix = e.dueDateEpochMs?.let { " | Due ${dateFmt.format(Date(it))}" }.orEmpty()
+            listOf(
+                dateTimeFmt.format(Date(e.timestampMs)),
+                typeLabel,
+                e.reference,
+                "${e.description}$dueSuffix",
+                if (e.debitAmount > 0.005) SupportedLocales.formatMoney(e.debitAmount, currencyCode) else "-",
+                if (e.creditAmount > 0.005) SupportedLocales.formatMoney(e.creditAmount, currencyCode) else "-",
+                SupportedLocales.formatMoney(e.runningBalance, currencyCode)
+            )
+        }
+        return headers to rows
+    }
+
+    fun zReportTableData(
+        summary: ZReportSummary,
+        currencyCode: String
+    ): Pair<List<String>, List<List<String>>> {
+        fun money(v: Double) = SupportedLocales.formatMoney(v, currencyCode)
+        val headers = listOf("Metric", "Value")
+        val rows = buildList {
+            add(listOf("Shift ID", summary.shiftId))
+            add(listOf("Status", summary.status.name))
+            add(listOf("Opened By", summary.openedBy))
+            add(listOf("Opened At", dateTimeFmt.format(Date(summary.openedAtMs))))
+            summary.closedBy?.let { add(listOf("Closed By", it)) }
+            summary.closedAtMs?.let { add(listOf("Closed At", dateTimeFmt.format(Date(it)))) }
+            add(listOf("Sales Count", summary.salesCount.toString()))
+            add(listOf("Voids Count", summary.voidsCount.toString()))
+            add(listOf("Refunds Count", summary.refundsCount.toString()))
+            add(listOf("Gross Sales", money(summary.grossSales)))
+            add(listOf("Discounts", money(summary.discountsTotal)))
+            add(listOf("Refunds", money(summary.refundsTotal)))
+            add(listOf("VAT Collected", money(summary.vatTotal)))
+            add(listOf("Net Sales", money(summary.netSales)))
+            add(listOf("Cash Sales", money(summary.cashSalesCollected)))
+            add(listOf("Card Sales", money(summary.cardSalesCollected)))
+            add(listOf("QR E-Wallet Sales", money(summary.qrSalesCollected)))
+            add(listOf("Credit Issued", money(summary.creditSalesIssued)))
+            add(listOf("Utang Cash Collected", money(summary.utangCashCollected)))
+            add(listOf("Utang Card Collected", money(summary.utangCardCollected)))
+            add(listOf("Cash Refunds", money(summary.cashRefunds)))
+            add(listOf("Opening Cash", money(summary.openingCash)))
+            add(listOf("Expected Cash", money(summary.expectedCash)))
+            summary.countedCash?.let { add(listOf("Counted Cash", money(it))) }
+            summary.variance?.let { v ->
+                val label = when {
+                    v > 0.005 -> "OVER (+${money(v)})"
+                    v < -0.005 -> "SHORT (${money(v)})"
+                    else -> "EXACT (${money(0.0)})"
+                }
+                add(listOf("Cash Variance", label))
+            }
+            if (!summary.notes.isNullOrBlank()) {
+                add(listOf("Notes", summary.notes))
+            }
+        }
+        return headers to rows
+    }
+
+    fun auditLogTableData(
+        logs: List<AuditLogEntity>,
+        currencyCode: String
+    ): Pair<List<String>, List<List<String>>> {
+        val headers = listOf("Timestamp", "Action", "Cashier", "Summary", "Details", "Delta")
+        val rows = logs.map { log ->
+            val deltaStr = log.amountDelta?.let {
+                val sign = if (it > 0) "+" else ""
+                "$sign${String.format(Locale.US, "%.2f", it)}"
+            } ?: "-"
+            listOf(
+                dateTimeFmt.format(Date(log.timestampMs)),
+                log.actionType,
+                log.cashierName,
+                log.summary,
+                log.details,
+                deltaStr
+            )
+        }
+        return headers to rows
+    }
+
     // --- TAX INVOICE RECEIPT BITMAP / PDF / ANDROID PRINT ---
 
     fun renderReceiptBitmap(sale: SaleEntity, settings: StoreSettingsEntity): Bitmap {
         val width = 720
         val items = sale.parsedItems
-        val height = (620 + items.size * 72).coerceAtLeast(720)
+        val extraSplitHeight = (if (sale.paymentMethod == "SPLIT") 70 else 0) +
+            (if (sale.creditDueDateEpochMs != null) 34 else 0) +
+            (if (sale.creditPaidAmount > 0.005) 34 else 0) +
+            (if (sale.loyaltyDiscountAmount > 0.005) 34 else 0) +
+            (if (!sale.loyaltyPhone.isNullOrBlank()) 136 else 0)
+        val height = (620 + extraSplitHeight + items.size * 72).coerceAtLeast(720)
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         canvas.drawColor(Color.WHITE)
@@ -486,7 +627,12 @@ object ExportHelper {
         canvas.drawText(dateTimeFmt.format(Date(sale.timestampMs)), right, y, monoRight)
         y += 30f
         canvas.drawText("Cashier: ${sale.cashierName}", left, y, mono)
-        canvas.drawText(sale.paymentMethod, right, y, monoRight)
+        val paymentTitle = if (sale.paymentMethod == "QR_EWALLET") {
+            "QR (${sale.qrWalletName ?: "E-Wallet"})"
+        } else {
+            sale.paymentMethod
+        }
+        canvas.drawText(paymentTitle, right, y, monoRight)
         y += 30f
         if (!sale.customerName.isNullOrBlank()) {
             canvas.drawText("Customer: ${sale.customerName}", left, y, mono)
@@ -517,16 +663,67 @@ object ExportHelper {
             canvas.drawText("-${SupportedLocales.formatMoney(disc, currency)}", right, y, monoRight)
             y += 30f
         }
+        if (sale.loyaltyDiscountAmount > 0.005) {
+            canvas.drawText("Loyalty Reward", left, y, mono)
+            canvas.drawText("-${SupportedLocales.formatMoney(sale.loyaltyDiscountAmount, currency)}", right, y, monoRight)
+            y += 30f
+        }
         canvas.drawText("VAT (${sale.vatRate}%)", left, y, mono)
         canvas.drawText(SupportedLocales.formatMoney(sale.vatAmount, currency), right, y, monoRight)
         y += 38f
         canvas.drawText("TOTAL", left, y, monoBold)
         canvas.drawText(SupportedLocales.formatMoney(sale.total, currency), right, y, monoBoldRight)
         y += 36f
+        if (sale.paymentMethod == "SPLIT") {
+            if (sale.cashPaid > 0.0) {
+                canvas.drawText("Cash Paid", left, y, mono)
+                canvas.drawText(SupportedLocales.formatMoney(sale.cashPaid, currency), right, y, monoRight)
+                y += 30f
+            }
+            if (sale.cardPaid > 0.0) {
+                canvas.drawText("Card Paid", left, y, mono)
+                canvas.drawText(SupportedLocales.formatMoney(sale.cardPaid, currency), right, y, monoRight)
+                y += 30f
+            }
+        }
+        if (sale.qrPaid > 0.0) {
+            canvas.drawText("QR (${sale.qrWalletName ?: "E-Wallet"})", left, y, mono)
+            canvas.drawText(SupportedLocales.formatMoney(sale.qrPaid, currency), right, y, monoRight)
+            y += 30f
+        }
         if (sale.creditAmount > 0.0) {
             canvas.drawText("Credit (${sale.creditStatus})", left, y, mono)
             canvas.drawText(SupportedLocales.formatMoney(sale.creditAmount, currency), right, y, monoRight)
             y += 30f
+            if (sale.creditPaidAmount > 0.005) {
+                canvas.drawText("Balance Due", left, y, mono)
+                canvas.drawText(SupportedLocales.formatMoney(sale.remainingCreditBalance, currency), right, y, monoRight)
+                y += 30f
+            }
+            sale.creditDueDateEpochMs?.let { dueMs ->
+                canvas.drawText("Due Date", left, y, mono)
+                canvas.drawText(dateFmt.format(Date(dueMs)), right, y, monoRight)
+                y += 30f
+            }
+        }
+        if (!sale.loyaltyPhone.isNullOrBlank()) {
+            val unitLabel = if (settings.loyaltyMode == "STAMPS") "stamps" else "pts"
+            canvas.drawLine(left, y, right, y, dashPaint)
+            y += 32f
+            canvas.drawText("Loyalty (${sale.loyaltyPhone})", left, y, mono)
+            val earnedStr = "+${SmsHelper.formatQuantity(sale.loyaltyEarned)} $unitLabel"
+            canvas.drawText(earnedStr, right, y, monoRight)
+            y += 30f
+            if (sale.loyaltyRedeemed > 0.005) {
+                canvas.drawText("Redeemed", left, y, mono)
+                canvas.drawText("-${SmsHelper.formatQuantity(sale.loyaltyRedeemed)} $unitLabel", right, y, monoRight)
+                y += 30f
+            }
+            sale.loyaltyBalanceAfter?.let { bal ->
+                canvas.drawText("Loyalty Balance", left, y, monoBold)
+                canvas.drawText("${SmsHelper.formatQuantity(bal)} $unitLabel", right, y, monoBoldRight)
+                y += 32f
+            }
         }
         canvas.drawLine(left, y, right, y, dashPaint)
         y += 40f
@@ -604,5 +801,189 @@ object ExportHelper {
             }
         }
         printManager.print("SwiftPOS Receipt ${sale.receiptNumber}", adapter, PrintAttributes.Builder().build())
+    }
+
+    // --- Z-REPORT BITMAP / PDF / ANDROID PRINT ---
+
+    fun renderZReportBitmap(summary: ZReportSummary, settings: StoreSettingsEntity): Bitmap {
+        val width = 720
+        val currency = settings.currencyCode
+        fun money(v: Double) = SupportedLocales.formatMoney(v, currency)
+
+        val rows = buildList {
+            add("Shift ID" to summary.shiftId.takeLast(12))
+            add("Status" to summary.status.name)
+            add("Opened By" to summary.openedBy)
+            add("Opened At" to dateTimeFmt.format(Date(summary.openedAtMs)))
+            summary.closedBy?.let { add("Closed By" to it) }
+            summary.closedAtMs?.let { add("Closed At" to dateTimeFmt.format(Date(it))) }
+            add("---" to "---")
+            add("Orders / Voids / Refunds" to "${summary.salesCount} / ${summary.voidsCount} / ${summary.refundsCount}")
+            add("Gross Sales" to money(summary.grossSales))
+            add("Total Discounts" to "-${money(summary.discountsTotal)}")
+            add("Total Refunds" to "-${money(summary.refundsTotal)}")
+            add("VAT Collected" to money(summary.vatTotal))
+            add("NET SALES" to money(summary.netSales))
+            add("---" to "---")
+            add("Cash Sales" to money(summary.cashSalesCollected))
+            add("Card Sales" to money(summary.cardSalesCollected))
+            add("QR E-Wallet Sales" to money(summary.qrSalesCollected))
+            add("Credit Issued" to money(summary.creditSalesIssued))
+            add("Utang Cash Collected" to money(summary.utangCashCollected))
+            add("Utang Card Collected" to money(summary.utangCardCollected))
+            add("Cash Refunds" to "-${money(summary.cashRefunds)}")
+            add("---" to "---")
+            add("Opening Cash" to money(summary.openingCash))
+            add("Expected Cash" to money(summary.expectedCash))
+            summary.countedCash?.let { add("Counted Cash" to money(it)) }
+            summary.variance?.let { v ->
+                val tag = when {
+                    v > 0.005 -> "OVER +"
+                    v < -0.005 -> "SHORT "
+                    else -> "EXACT "
+                }
+                add("VARIANCE" to "$tag${money(v)}")
+            }
+        }
+
+        val extraNotesHeight = if (!summary.notes.isNullOrBlank()) 64 else 0
+        val height = (340 + extraNotesHeight + rows.size * 34).coerceAtLeast(780)
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.WHITE)
+
+        val centerBold = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(11, 31, 58)
+            textSize = 32f
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val centerSub = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(71, 85, 105)
+            textSize = 21f
+            textAlign = Paint.Align.CENTER
+        }
+        val mono = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(15, 23, 42)
+            textSize = 22f
+            typeface = Typeface.MONOSPACE
+        }
+        val monoBold = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(11, 31, 58)
+            textSize = 24f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        }
+        val monoRight = Paint(mono).apply { textAlign = Paint.Align.RIGHT }
+        val monoBoldRight = Paint(monoBold).apply { textAlign = Paint.Align.RIGHT }
+        val dashPaint = Paint().apply {
+            color = Color.rgb(148, 163, 184)
+            strokeWidth = 2f
+        }
+
+        val cx = width / 2f
+        val left = 42f
+        val right = width - 42f
+        var y = 62f
+
+        canvas.drawText(settings.storeName, cx, y, centerBold)
+        y += 32f
+        canvas.drawText("Z-REPORT • SHIFT SUMMARY", cx, y, centerBold.apply { textSize = 24f })
+        y += 28f
+        if (settings.storeAddress.isNotBlank()) {
+            canvas.drawText(settings.storeAddress, cx, y, centerSub)
+            y += 26f
+        }
+        canvas.drawLine(left, y, right, y, dashPaint)
+        y += 34f
+
+        rows.forEach { (k, v) ->
+            if (k == "---") {
+                canvas.drawLine(left, y - 10f, right, y - 10f, dashPaint)
+                y += 18f
+            } else {
+                val isBold = k == "NET SALES" || k == "Expected Cash" || k == "VARIANCE"
+                canvas.drawText(k, left, y, if (isBold) monoBold else mono)
+                canvas.drawText(v, right, y, if (isBold) monoBoldRight else monoRight)
+                y += 34f
+            }
+        }
+
+        if (!summary.notes.isNullOrBlank()) {
+            canvas.drawLine(left, y - 8f, right, y - 8f, dashPaint)
+            y += 26f
+            canvas.drawText("Notes: ${summary.notes.take(46)}", left, y, mono)
+            y += 30f
+        }
+
+        canvas.drawLine(left, y, right, y, dashPaint)
+        y += 36f
+        canvas.drawText("Generated ${dateTimeFmt.format(Date())} • SwiftPOS", cx, y, centerSub)
+        return bitmap
+    }
+
+    fun writeZReportPdfFile(
+        context: Context,
+        summary: ZReportSummary,
+        settings: StoreSettingsEntity
+    ): File {
+        val safeId = summary.shiftId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        val file = File(receiptsDir(context), "zreport_$safeId.pdf")
+        val bmp = renderZReportBitmap(summary, settings)
+        val pdf = PdfDocument()
+        val pageInfo = PdfDocument.PageInfo.Builder(bmp.width, bmp.height, 1).create()
+        val page = pdf.startPage(pageInfo)
+        page.canvas.drawBitmap(bmp, 0f, 0f, null)
+        pdf.finishPage(page)
+        FileOutputStream(file).use { pdf.writeTo(it) }
+        pdf.close()
+        bmp.recycle()
+        return file
+    }
+
+    fun printZReportWithSystemPrintManager(
+        context: Context,
+        summary: ZReportSummary,
+        settings: StoreSettingsEntity
+    ) {
+        val printManager = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: return
+        val pdfFile = writeZReportPdfFile(context, summary, settings)
+        val adapter = object : PrintDocumentAdapter() {
+            override fun onLayout(
+                oldAttributes: PrintAttributes?,
+                newAttributes: PrintAttributes,
+                cancellationSignal: CancellationSignal?,
+                callback: LayoutResultCallback,
+                extras: Bundle?
+            ) {
+                if (cancellationSignal?.isCanceled == true) {
+                    callback.onLayoutCancelled()
+                    return
+                }
+                val info = PrintDocumentInfo.Builder("SwiftPOS_ZReport_${summary.shiftId}.pdf")
+                    .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
+                    .setPageCount(1)
+                    .build()
+                callback.onLayoutFinished(info, true)
+            }
+
+            override fun onWrite(
+                pages: Array<out PageRange>?,
+                destination: ParcelFileDescriptor,
+                cancellationSignal: CancellationSignal?,
+                callback: WriteResultCallback
+            ) {
+                try {
+                    pdfFile.inputStream().use { input ->
+                        FileOutputStream(destination.fileDescriptor).use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    callback.onWriteFinished(arrayOf(PageRange.ALL_PAGES))
+                } catch (e: Exception) {
+                    callback.onWriteFailed(e.message)
+                }
+            }
+        }
+        printManager.print("SwiftPOS Z-Report ${summary.shiftId}", adapter, PrintAttributes.Builder().build())
     }
 }

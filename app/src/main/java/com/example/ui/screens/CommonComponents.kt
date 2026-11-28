@@ -6,6 +6,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,17 +22,21 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AddShoppingCart
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.LocalOffer
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -46,6 +53,8 @@ import com.example.data.model.ExpiryAlertItem
 import com.example.data.model.SyncConnectionState
 import com.example.data.model.SyncStatusUi
 import com.example.i18n.AppStrings
+import com.example.i18n.SupportedLocales
+import com.example.i18n.Translations
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.SuccessGreen
@@ -189,9 +198,15 @@ fun ExpiryWarningBanner(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ExpiryAlertsDialog(
     alerts: List<ExpiryAlertItem>,
+    currencyCode: String = "AED",
+    strings: AppStrings = Translations.forCode("en"),
+    isAdmin: Boolean = false,
+    onApplyPriceMarkdown: ((productId: String, discountPercent: Double) -> Unit)? = null,
+    onAddToCartWithDiscount: ((productId: String, discountPercent: Double) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
@@ -221,7 +236,7 @@ fun ExpiryAlertsDialog(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 360.dp),
+                        .heightIn(max = 380.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(alerts, key = { it.productId }) { item ->
@@ -242,7 +257,8 @@ fun ExpiryAlertsDialog(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .border(1.dp, badgeColor.copy(alpha = 0.3f), RoundedCornerShape(10.dp))
-                                    .padding(10.dp)
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -264,7 +280,6 @@ fun ExpiryAlertsDialog(
                                         color = badgeColor
                                     )
                                 }
-                                Spacer(Modifier.height(4.dp))
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween
@@ -280,6 +295,63 @@ fun ExpiryAlertsDialog(
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                }
+                                val sugPct = item.suggestedDiscountPercent
+                                val sugPrice = item.suggestedMarkdownPrice
+                                if (!item.isExpired && sugPct != null && sugPrice != null && item.currentPrice > 0.0) {
+                                    val pctStr = SmsHelper.formatQuantity(sugPct)
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = SuccessGreen.copy(alpha = 0.14f),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.LocalOffer,
+                                                contentDescription = null,
+                                                tint = SuccessGreen,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Text(
+                                                text = "${strings.suggestedMarkdown}: -$pctStr% (${SupportedLocales.formatMoney(item.currentPrice, currencyCode)} -> ${SupportedLocales.formatMoney(sugPrice, currencyCode)})",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontFamily = JetBrainsMonoFontFamily,
+                                                fontWeight = FontWeight.Bold,
+                                                color = SuccessGreen
+                                            )
+                                        }
+                                    }
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        if (isAdmin && onApplyPriceMarkdown != null) {
+                                            Button(
+                                                onClick = { onApplyPriceMarkdown(item.productId, sugPct) },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier.testTag("expiry_apply_price_${item.productId}")
+                                            ) {
+                                                Icon(Icons.Default.LocalOffer, contentDescription = null, modifier = Modifier.size(14.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("${strings.applyMarkdownPrice} (-$pctStr%)", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        }
+                                        if (onAddToCartWithDiscount != null) {
+                                            OutlinedButton(
+                                                onClick = { onAddToCartWithDiscount(item.productId, sugPct) },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier.testTag("expiry_add_cart_${item.productId}")
+                                            ) {
+                                                Icon(Icons.Default.AddShoppingCart, contentDescription = null, modifier = Modifier.size(14.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("${strings.addToCartWithDiscount} (-$pctStr%)", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

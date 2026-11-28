@@ -42,7 +42,7 @@ jobs:
           <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SwiftPOS</title></head>
           <body style="font-family:system-ui,sans-serif;max-width:640px;margin:3rem auto;padding:1rem;">
             <h1>SwiftPOS (com.sharjahphc.swiftpos)</h1>
-            <p>Offline-first Point of Sale with Firebase Cloud Sync, Credit (Utang) SMS notices, Inventory &amp; Expiry Alerts, ESC/POS Printing, and Reports.</p>
+            <p>Offline-first Point of Sale with free Google Drive Sync, Credit (Utang) SMS notices, Inventory &amp; Expiry Alerts, ESC/POS Printing, and Reports.</p>
           </body>
           </html>
           EOF

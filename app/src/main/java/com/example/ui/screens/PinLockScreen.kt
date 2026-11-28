@@ -24,11 +24,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
+import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.LightMode
-import androidx.compose.material.icons.filled.Login
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -44,25 +44,21 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.credentials.CredentialManager
 import com.example.R
 import com.example.data.local.StoreSettingsEntity
 import com.example.data.model.SyncStatusUi
-import com.example.data.remote.GoogleAuthHelper
 import com.example.i18n.AppStrings
 import com.example.i18n.SupportedLocales
 import com.example.ui.theme.DangerRed
@@ -75,19 +71,15 @@ fun PinLockScreen(
     settings: StoreSettingsEntity,
     strings: AppStrings,
     syncStatus: SyncStatusUi,
+    isDriveConnecting: Boolean,
     onLoginPin: (String, (Boolean) -> Unit) -> Unit,
     onChangeLanguage: (String) -> Unit,
     onToggleTheme: () -> Unit,
-    onGoogleAuthMessage: (String) -> Unit
+    onConnectGoogleDrive: () -> Unit
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
-
     var pinInput by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var langMenuExpanded by remember { mutableStateOf(false) }
-    var isGoogleSigningIn by remember { mutableStateOf(false) }
 
     fun submitPin(pin: String) {
         onLoginPin(pin) { ok ->
@@ -151,22 +143,8 @@ fun PinLockScreen(
                     syncStatus = syncStatus,
                     strings = strings,
                     onClick = {
-                        if (syncStatus.ownerEmail == null && !isGoogleSigningIn) {
-                            isGoogleSigningIn = true
-                            GoogleAuthHelper.onGoogleSignInClicked(
-                                context = context,
-                                credentialManager = credentialManager,
-                                onAuthSuccess = {
-                                    isGoogleSigningIn = false
-                                    onGoogleAuthMessage("Google Cloud Sync connected!")
-                                },
-                                onAuthError = { msg ->
-                                    isGoogleSigningIn = false
-                                    onGoogleAuthMessage(msg)
-                                },
-                                scope = scope,
-                                onAuthCancelled = { isGoogleSigningIn = false }
-                            )
+                        if (syncStatus.ownerEmail == null && !isDriveConnecting) {
+                            onConnectGoogleDrive()
                         }
                     }
                 )
@@ -429,7 +407,7 @@ fun PinLockScreen(
                             contentColor = Color.White
                         )
                     ) {
-                        Icon(Icons.Default.Login, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text("Unlock Register", fontWeight = FontWeight.Bold)
                     }
@@ -460,7 +438,7 @@ fun PinLockScreen(
                             style = MaterialTheme.typography.titleSmall
                         )
                         Text(
-                            text = syncStatus.ownerEmail ?: "Link Google account for live cloud backup & remote monitoring",
+                            text = syncStatus.ownerEmail ?: "Free Google Drive backup & auto-sync on every register or purchase",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -469,39 +447,23 @@ fun PinLockScreen(
                     if (syncStatus.ownerEmail != null) {
                         Icon(
                             imageVector = Icons.Default.CloudDone,
-                            contentDescription = "Cloud Linked",
+                            contentDescription = "Google Drive Linked",
                             tint = SuccessGreen,
                             modifier = Modifier.size(24.dp)
                         )
                     } else {
                         OutlinedButton(
-                            onClick = {
-                                isGoogleSigningIn = true
-                                GoogleAuthHelper.onGoogleSignInClicked(
-                                    context = context,
-                                    credentialManager = credentialManager,
-                                    onAuthSuccess = {
-                                        isGoogleSigningIn = false
-                                        onGoogleAuthMessage("Signed in with Google — Cloud Sync active!")
-                                    },
-                                    onAuthError = { msg ->
-                                        isGoogleSigningIn = false
-                                        onGoogleAuthMessage(msg)
-                                    },
-                                    scope = scope,
-                                    onAuthCancelled = { isGoogleSigningIn = false }
-                                )
-                            },
-                            enabled = !isGoogleSigningIn,
+                            onClick = onConnectGoogleDrive,
+                            enabled = !isDriveConnecting,
                             modifier = Modifier.testTag("lock_google_signin_button")
                         ) {
-                            if (isGoogleSigningIn) {
+                            if (isDriveConnecting) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(16.dp),
                                     strokeWidth = 2.dp
                                 )
                             } else {
-                                Text("Sign In", style = MaterialTheme.typography.labelMedium)
+                                Text("Connect Drive", style = MaterialTheme.typography.labelMedium)
                             }
                         }
                     }

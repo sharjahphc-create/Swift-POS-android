@@ -10,6 +10,8 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 import com.example.data.local.SaleEntity
 import com.example.data.local.StoreSettingsEntity
+import com.example.data.model.ShiftStatus
+import com.example.data.model.ZReportSummary
 import com.example.i18n.SupportedLocales
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -129,23 +131,143 @@ object EscPosPrinter {
         if (totalDiscount > 0.0) {
             out.write(twoCol("Discount:", "-${SupportedLocales.formatMoney(totalDiscount, currency)}", width).toByteArray(Charsets.UTF_8))
         }
+        if (sale.loyaltyDiscountAmount > 0.005) {
+            out.write(twoCol("Loyalty Reward:", "-${SupportedLocales.formatMoney(sale.loyaltyDiscountAmount, currency)}", width).toByteArray(Charsets.UTF_8))
+        }
         out.write(twoCol("VAT (${sale.vatRate}%):", SupportedLocales.formatMoney(sale.vatAmount, currency), width).toByteArray(Charsets.UTF_8))
         out.write(CMD_BOLD_ON)
         out.write(twoCol("TOTAL:", SupportedLocales.formatMoney(sale.total, currency), width).toByteArray(Charsets.UTF_8))
         out.write(CMD_BOLD_OFF)
         out.write(divider.toByteArray(Charsets.UTF_8))
-        out.write(twoCol("Payment:", sale.paymentMethod, width).toByteArray(Charsets.UTF_8))
+        val paymentDisplay = if (sale.paymentMethod == "QR_EWALLET") {
+            "QR (${sale.qrWalletName ?: "E-Wallet"})"
+        } else {
+            sale.paymentMethod
+        }
+        out.write(twoCol("Payment:", paymentDisplay, width).toByteArray(Charsets.UTF_8))
         if (sale.cashPaid > 0.0) {
             out.write(twoCol("Cash Paid:", SupportedLocales.formatMoney(sale.cashPaid, currency), width).toByteArray(Charsets.UTF_8))
         }
         if (sale.cardPaid > 0.0) {
             out.write(twoCol("Card Paid:", SupportedLocales.formatMoney(sale.cardPaid, currency), width).toByteArray(Charsets.UTF_8))
         }
+        if (sale.qrPaid > 0.0) {
+            out.write(twoCol("QR Paid (${sale.qrWalletName ?: "QR"}):", SupportedLocales.formatMoney(sale.qrPaid, currency), width).toByteArray(Charsets.UTF_8))
+        }
         if (sale.creditAmount > 0.0) {
             out.write(twoCol("Credit (${sale.creditStatus}):", SupportedLocales.formatMoney(sale.creditAmount, currency), width).toByteArray(Charsets.UTF_8))
         }
+        if (!sale.loyaltyPhone.isNullOrBlank()) {
+            val unitLabel = if (settings.loyaltyMode == "STAMPS") "stamps" else "pts"
+            out.write(divider.toByteArray(Charsets.UTF_8))
+            out.write(twoCol("Loyalty:", sale.loyaltyPhone, width).toByteArray(Charsets.UTF_8))
+            if (sale.loyaltyRedeemed > 0.005) {
+                out.write(twoCol("Redeemed:", "-${SmsHelper.formatQuantity(sale.loyaltyRedeemed)} $unitLabel", width).toByteArray(Charsets.UTF_8))
+            }
+            if (sale.loyaltyEarned > 0.005) {
+                out.write(twoCol("Earned:", "+${SmsHelper.formatQuantity(sale.loyaltyEarned)} $unitLabel", width).toByteArray(Charsets.UTF_8))
+            }
+            sale.loyaltyBalanceAfter?.let { bal ->
+                out.write(twoCol("Balance:", "${SmsHelper.formatQuantity(bal)} $unitLabel", width).toByteArray(Charsets.UTF_8))
+            }
+        }
         out.write(CMD_ALIGN_CENTER)
         out.write("\nThank you for your business!\n".toByteArray(Charsets.UTF_8))
+        out.write("Powered by SwiftPOS\n".toByteArray(Charsets.UTF_8))
+        out.write(CMD_FEED_AND_CUT)
+        return out.toByteArray()
+    }
+
+    fun buildEscPosZReportBytes(
+        summary: ZReportSummary,
+        settings: StoreSettingsEntity
+    ): ByteArray {
+        val width = if (settings.paperWidthMm == 80) 48 else 32
+        val divider = "-".repeat(width) + "\n"
+        val dtFmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+        val currency = settings.currencyCode
+        fun money(v: Double) = SupportedLocales.formatMoney(v, currency)
+
+        val out = ByteArrayOutputStream()
+        out.write(CMD_INIT)
+        out.write(CMD_ALIGN_CENTER)
+        out.write(CMD_BOLD_ON)
+        out.write(CMD_DOUBLE_SIZE)
+        out.write("${settings.storeName}\n".toByteArray(Charsets.UTF_8))
+        out.write(CMD_NORMAL_SIZE)
+        out.write("Z-REPORT / SHIFT SUMMARY\n".toByteArray(Charsets.UTF_8))
+        out.write(CMD_BOLD_OFF)
+        if (settings.storeAddress.isNotBlank()) {
+            out.write("${settings.storeAddress}\n".toByteArray(Charsets.UTF_8))
+        }
+        out.write(CMD_ALIGN_LEFT)
+        out.write(divider.toByteArray(Charsets.UTF_8))
+        out.write(twoCol("Shift:", summary.shiftId.takeLast(10), width).toByteArray(Charsets.UTF_8))
+        out.write(twoCol("Status:", summary.status.name, width).toByteArray(Charsets.UTF_8))
+        out.write(twoCol("Opened By:", summary.openedBy, width).toByteArray(Charsets.UTF_8))
+        out.write(twoCol("Opened:", dtFmt.format(Date(summary.openedAtMs)), width).toByteArray(Charsets.UTF_8))
+        summary.closedBy?.let {
+            out.write(twoCol("Closed By:", it, width).toByteArray(Charsets.UTF_8))
+        }
+        summary.closedAtMs?.let {
+            out.write(twoCol("Closed:", dtFmt.format(Date(it)), width).toByteArray(Charsets.UTF_8))
+        }
+        out.write(divider.toByteArray(Charsets.UTF_8))
+        out.write(CMD_BOLD_ON)
+        out.write("SALES SUMMARY\n".toByteArray(Charsets.UTF_8))
+        out.write(CMD_BOLD_OFF)
+        out.write(twoCol("Orders / Voids / Ref:", "${summary.salesCount}/${summary.voidsCount}/${summary.refundsCount}", width).toByteArray(Charsets.UTF_8))
+        out.write(twoCol("Gross Sales:", money(summary.grossSales), width).toByteArray(Charsets.UTF_8))
+        out.write(twoCol("Discounts:", "-${money(summary.discountsTotal)}", width).toByteArray(Charsets.UTF_8))
+        out.write(twoCol("Refunds:", "-${money(summary.refundsTotal)}", width).toByteArray(Charsets.UTF_8))
+        out.write(twoCol("VAT Collected:", money(summary.vatTotal), width).toByteArray(Charsets.UTF_8))
+        out.write(CMD_BOLD_ON)
+        out.write(twoCol("Net Sales:", money(summary.netSales), width).toByteArray(Charsets.UTF_8))
+        out.write(CMD_BOLD_OFF)
+        out.write(divider.toByteArray(Charsets.UTF_8))
+        out.write(CMD_BOLD_ON)
+        out.write("PAYMENTS & COLLECTIONS\n".toByteArray(Charsets.UTF_8))
+        out.write(CMD_BOLD_OFF)
+        out.write(twoCol("Cash Sales:", money(summary.cashSalesCollected), width).toByteArray(Charsets.UTF_8))
+        out.write(twoCol("Card Sales:", money(summary.cardSalesCollected), width).toByteArray(Charsets.UTF_8))
+        if (summary.qrSalesCollected > 0.005) {
+            out.write(twoCol("QR E-Wallet:", money(summary.qrSalesCollected), width).toByteArray(Charsets.UTF_8))
+        }
+        out.write(twoCol("Credit Issued:", money(summary.creditSalesIssued), width).toByteArray(Charsets.UTF_8))
+        if (summary.utangCashCollected > 0.005) {
+            out.write(twoCol("Utang Cash Coll.:", money(summary.utangCashCollected), width).toByteArray(Charsets.UTF_8))
+        }
+        if (summary.utangCardCollected > 0.005) {
+            out.write(twoCol("Utang Card Coll.:", money(summary.utangCardCollected), width).toByteArray(Charsets.UTF_8))
+        }
+        if (summary.cashRefunds > 0.005) {
+            out.write(twoCol("Cash Refunds:", "-${money(summary.cashRefunds)}", width).toByteArray(Charsets.UTF_8))
+        }
+        out.write(divider.toByteArray(Charsets.UTF_8))
+        out.write(CMD_BOLD_ON)
+        out.write("CASH DRAWER RECONCILIATION\n".toByteArray(Charsets.UTF_8))
+        out.write(CMD_BOLD_OFF)
+        out.write(twoCol("Opening Cash:", money(summary.openingCash), width).toByteArray(Charsets.UTF_8))
+        out.write(twoCol("Expected Cash:", money(summary.expectedCash), width).toByteArray(Charsets.UTF_8))
+        summary.countedCash?.let { counted ->
+            out.write(twoCol("Counted Cash:", money(counted), width).toByteArray(Charsets.UTF_8))
+        }
+        summary.variance?.let { v ->
+            val tag = when {
+                v > 0.005 -> "OVER +"
+                v < -0.005 -> "SHORT "
+                else -> "EXACT "
+            }
+            out.write(CMD_BOLD_ON)
+            out.write(twoCol("Variance:", "$tag${money(v)}", width).toByteArray(Charsets.UTF_8))
+            out.write(CMD_BOLD_OFF)
+        }
+        if (!summary.notes.isNullOrBlank()) {
+            out.write(divider.toByteArray(Charsets.UTF_8))
+            out.write("Notes: ${summary.notes}\n".toByteArray(Charsets.UTF_8))
+        }
+        out.write(CMD_ALIGN_CENTER)
+        out.write("\nPrinted ${dtFmt.format(Date())}\n".toByteArray(Charsets.UTF_8))
         out.write("Powered by SwiftPOS\n".toByteArray(Charsets.UTF_8))
         out.write(CMD_FEED_AND_CUT)
         return out.toByteArray()

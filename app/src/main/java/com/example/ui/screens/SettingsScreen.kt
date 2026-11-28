@@ -3,10 +3,14 @@ package com.example.ui.screens
 import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -25,18 +29,22 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.filled.Logout
+import androidx.compose.material.icons.filled.LocalOffer
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Store
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -49,18 +57,21 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -68,12 +79,17 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.credentials.CredentialManager
+import com.example.data.local.CreditPaymentEntity
+import com.example.data.local.LoyaltyMemberEntity
+import com.example.data.local.ProductEntity
+import com.example.data.local.SaleEntity
 import com.example.data.local.StaffEntity
 import com.example.data.local.StoreSettingsEntity
+import com.example.data.model.ExpiryMarkdownRule
+import com.example.data.model.QrWalletConfig
 import com.example.data.model.StaffRole
 import com.example.data.model.SyncStatusUi
-import com.example.data.remote.GoogleAuthHelper
+import com.example.data.remote.GoogleDriveSyncRepository
 import com.example.i18n.AppStrings
 import com.example.i18n.SupportedLocales
 import com.example.ui.theme.DangerRed
@@ -81,6 +97,8 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.SuccessGreen
 import com.example.util.EscPosPrinter
 import com.example.util.PairedBluetoothPrinter
+import com.example.util.QrImageCodec
+import java.util.UUID
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -93,17 +111,22 @@ fun SettingsScreen(
     settings: StoreSettingsEntity,
     strings: AppStrings,
     syncStatus: SyncStatusUi,
+    isDriveConnecting: Boolean,
     onUpdateSettings: (StoreSettingsEntity) -> Unit,
     onAddStaff: (String, StaffRole, String, String, (Result<StaffEntity>) -> Unit) -> Unit,
     onUpdateStaffPin: (String, String, String, (Result<Unit>) -> Unit) -> Unit,
     onDeleteStaff: (String, (Result<Unit>) -> Unit) -> Unit,
-    onBeforeGoogleSignOut: () -> Unit,
+    onConnectGoogleDrive: () -> Unit,
+    onDisconnectGoogleDrive: () -> Unit,
     onForceCloudSync: () -> Unit,
-    onShowMessage: (String) -> Unit
+    onShowMessage: (String) -> Unit,
+    sales: List<SaleEntity> = emptyList(),
+    creditPayments: List<CreditPaymentEntity> = emptyList(),
+    products: List<ProductEntity> = emptyList(),
+    loyaltyMembers: List<LoyaltyMemberEntity> = emptyList(),
+    onAdjustLoyaltyBalance: (String, Double) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
     val isAdmin = currentStaff.staffRole == StaffRole.ADMIN
 
     var storeName by remember(settings.storeName) { mutableStateOf(settings.storeName) }
@@ -118,7 +141,6 @@ fun SettingsScreen(
     var editingPinStaff by remember { mutableStateOf<StaffEntity?>(null) }
     var showPrinterPicker by remember { mutableStateOf(false) }
     var pairedPrinters by remember { mutableStateOf<List<PairedBluetoothPrinter>>(emptyList()) }
-    var isGoogleLoading by remember { mutableStateOf(false) }
 
     val btPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -134,7 +156,7 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(bottom = 28.dp)
     ) {
-        // 1. Cloud Sync & Online Owner Monitoring (Firebase Auth + Cloud Firestore)
+        // 1. Free Google Drive Sync & Owner Monitoring (No Firebase Subscription)
         item {
             SettingsSectionCard(
                 title = strings.cloudSyncTitle,
@@ -144,7 +166,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(4.dp))
                 if (syncStatus.ownerEmail != null) {
                     Text(
-                        text = "Signed in as ${syncStatus.ownerEmail}",
+                        text = "Connected: ${syncStatus.ownerEmail}",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = SuccessGreen
@@ -153,10 +175,30 @@ fun SettingsScreen(
                         SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(it))
                     } ?: "Pending"
                     Text(
-                        text = "Real-time sync active • Pending offline queue: ${syncStatus.pendingCount} • Last sync: $syncTime",
+                        text = "Folder: Google Drive / ${GoogleDriveSyncRepository.SYNC_FOLDER_NAME}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "Auto-syncs on every purchase or change • Pending queue: ${syncStatus.pendingCount} • Last sync: $syncTime",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    syncStatus.lastSyncEvent?.let { evt ->
+                        Text(
+                            text = "Last event: $evt",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    syncStatus.errorMessage?.let { err ->
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = DangerRed
+                        )
+                    }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Button(
                             onClick = onForceCloudSync,
@@ -166,57 +208,51 @@ fun SettingsScreen(
                             Spacer(Modifier.width(6.dp))
                             Text("Sync Now")
                         }
-                        OutlinedButton(
-                            onClick = {
-                                GoogleAuthHelper.signOut(
-                                    credentialManager = credentialManager,
-                                    scope = scope,
-                                    onBeforeSignOut = onBeforeGoogleSignOut,
-                                    onSignOutComplete = { onShowMessage("Signed out of Cloud Sync (Local offline mode active)") }
-                                )
-                            },
-                            modifier = Modifier.testTag("settings_google_signout_button")
-                        ) {
-                            Icon(Icons.Default.Logout, contentDescription = null, modifier = Modifier.size(16.dp), tint = DangerRed)
-                            Spacer(Modifier.width(6.dp))
-                            Text("Sign Out", color = DangerRed)
+                        if (syncStatus.errorMessage != null) {
+                            OutlinedButton(
+                                onClick = onConnectGoogleDrive,
+                                enabled = !isDriveConnecting
+                            ) {
+                                Text("Reconnect Drive")
+                            }
                         }
+                        if (isAdmin) {
+                            OutlinedButton(
+                                onClick = onDisconnectGoogleDrive,
+                                modifier = Modifier.testTag("settings_google_signout_button")
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, modifier = Modifier.size(16.dp), tint = DangerRed)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Disconnect", color = DangerRed)
+                            }
+                        }
+                    }
+                    if (!isAdmin) {
+                        Text(
+                            text = "Only an Admin can disconnect Google Drive sync.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 } else {
                     Text(
-                        text = "Sign in with Google to automatically sync store settings, inventory, sales, refunds, and credit (Utang) updates to Cloud Firestore in real time—and monitor live from another phone.",
+                        text = "Sync free through your own Google Drive (no subscription required). Automatically saves and syncs to '${GoogleDriveSyncRepository.SYNC_FOLDER_NAME}' every time a purchase or any store change occurs.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Button(
-                        onClick = {
-                            isGoogleLoading = true
-                            GoogleAuthHelper.onGoogleSignInClicked(
-                                context = context,
-                                credentialManager = credentialManager,
-                                onAuthSuccess = {
-                                    isGoogleLoading = false
-                                    onShowMessage("Google Cloud Sync enabled!")
-                                },
-                                onAuthError = { msg ->
-                                    isGoogleLoading = false
-                                    onShowMessage(msg)
-                                },
-                                scope = scope,
-                                onAuthCancelled = { isGoogleLoading = false }
-                            )
-                        },
-                        enabled = !isGoogleLoading,
+                        onClick = onConnectGoogleDrive,
+                        enabled = !isDriveConnecting,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp)
                             .testTag("settings_google_signin_button"),
                         colors = ButtonDefaults.buttonColors(containerColor = SuccessGreen, contentColor = Color.White)
                     ) {
-                        if (isGoogleLoading) {
+                        if (isDriveConnecting) {
                             CircularProgressIndicator(modifier = Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
                         } else {
-                            Text("Sign in with Google", fontWeight = FontWeight.Bold)
+                            Text("Connect Google Drive (Free)", fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -482,6 +518,55 @@ fun SettingsScreen(
                 }
             }
         }
+
+        // 6. Expiry Auto-Markdown Rules (Configurable tiers synced via Google Drive)
+        item {
+            ExpiryMarkdownSettingsCard(
+                settings = settings,
+                strings = strings,
+                isAdmin = isAdmin,
+                onUpdateSettings = onUpdateSettings,
+                onShowMessage = onShowMessage
+            )
+        }
+
+        // 7. QR E-Wallet Payments (GCash, Maya, UPI, etc. — stored locally & synced via Drive)
+        item {
+            QrWalletsSettingsCard(
+                settings = settings,
+                strings = strings,
+                isAdmin = isAdmin,
+                onUpdateSettings = onUpdateSettings,
+                onShowMessage = onShowMessage
+            )
+        }
+
+        // 8. Daily Owner Digest (Local scheduled summary notification — zero server / zero SMS cost)
+        item {
+            DailyDigestSettingsCard(
+                settings = settings,
+                strings = strings,
+                isAdmin = isAdmin,
+                sales = sales,
+                creditPayments = creditPayments,
+                products = products,
+                onUpdateSettings = onUpdateSettings,
+                onShowMessage = onShowMessage
+            )
+        }
+
+        // 9. Customer Loyalty (Points or Stamp Card keyed by phone number)
+        item {
+            LoyaltySettingsCard(
+                settings = settings,
+                strings = strings,
+                isAdmin = isAdmin,
+                loyaltyMembers = loyaltyMembers,
+                onUpdateSettings = onUpdateSettings,
+                onShowMessage = onShowMessage,
+                onAdjustLoyaltyBalance = onAdjustLoyaltyBalance
+            )
+        }
     }
 
     // Currency Picker Dialog
@@ -694,7 +779,7 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun SettingsSectionCard(
+internal fun SettingsSectionCard(
     title: String,
     icon: ImageVector,
     content: @Composable () -> Unit
@@ -722,3 +807,507 @@ private fun SettingsSectionCard(
         }
     }
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ExpiryMarkdownSettingsCard(
+    settings: StoreSettingsEntity,
+    strings: AppStrings,
+    isAdmin: Boolean,
+    onUpdateSettings: (StoreSettingsEntity) -> Unit,
+    onShowMessage: (String) -> Unit
+) {
+    val parsedRules = remember(settings.expiryMarkdownRulesJson) {
+        ExpiryMarkdownRule.parseRulesJson(settings.expiryMarkdownRulesJson)
+    }
+    var editableRows by remember(settings.expiryMarkdownRulesJson) {
+        mutableStateOf(
+            parsedRules.map {
+                it.daysThreshold.toString() to com.example.util.SmsHelper.formatQuantity(it.discountPercent)
+            }
+        )
+    }
+
+    SettingsSectionCard(
+        title = strings.expiryAutoMarkdown,
+        icon = Icons.Default.LocalOffer
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = strings.enableExpiryMarkdown,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f)
+            )
+            Switch(
+                checked = settings.expiryMarkdownEnabled,
+                enabled = isAdmin,
+                onCheckedChange = { enabled ->
+                    onUpdateSettings(settings.copy(expiryMarkdownEnabled = enabled))
+                },
+                modifier = Modifier.testTag("settings_expiry_markdown_toggle")
+            )
+        }
+
+        if (settings.expiryMarkdownEnabled) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = strings.autoCartDiscountLabel,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                Switch(
+                    checked = settings.expiryAutoCartDiscount,
+                    enabled = isAdmin,
+                    onCheckedChange = { autoCart ->
+                        onUpdateSettings(settings.copy(expiryAutoCartDiscount = autoCart))
+                    },
+                    modifier = Modifier.testTag("settings_expiry_auto_cart_toggle")
+                )
+            }
+
+            HorizontalDivider()
+            Text(
+                text = strings.markdownRulesLabel,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+
+            if (!isAdmin) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    parsedRules.forEach { rule ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant
+                        ) {
+                            Text(
+                                text = "${rule.daysThreshold}d -> -${com.example.util.SmsHelper.formatQuantity(rule.discountPercent)}%",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+            } else {
+                editableRows.forEachIndexed { index, (daysStr, pctStr) ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = daysStr,
+                            onValueChange = { raw ->
+                                val clean = raw.filter { it.isDigit() }.take(3)
+                                editableRows = editableRows.toMutableList().also {
+                                    it[index] = clean to pctStr
+                                }
+                            },
+                            label = { Text(strings.daysBeforeExpiry, maxLines = 1) },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("expiry_rule_days_$index")
+                        )
+                        OutlinedTextField(
+                            value = pctStr,
+                            onValueChange = { raw ->
+                                val clean = raw.filter { it.isDigit() || it == '.' }.take(5)
+                                editableRows = editableRows.toMutableList().also {
+                                    it[index] = daysStr to clean
+                                }
+                            },
+                            label = { Text(strings.discountPercentLabel, maxLines = 1) },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("expiry_rule_pct_$index")
+                        )
+                        if (editableRows.size > 1) {
+                            IconButton(
+                                onClick = {
+                                    editableRows = editableRows.toMutableList().also { it.removeAt(index) }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteOutline,
+                                    contentDescription = "Remove rule",
+                                    tint = DangerRed
+                                )
+                            }
+                        }
+                    }
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (editableRows.size < 6) {
+                        OutlinedButton(
+                            onClick = {
+                                editableRows = editableRows + ("3" to "50")
+                            },
+                            modifier = Modifier.testTag("expiry_rule_add_button")
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(strings.addRule)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            editableRows = ExpiryMarkdownRule.defaultRules.map {
+                                it.daysThreshold.toString() to com.example.util.SmsHelper.formatQuantity(it.discountPercent)
+                            }
+                            onUpdateSettings(
+                                settings.copy(expiryMarkdownRulesJson = ExpiryMarkdownRule.DEFAULT_RULES_JSON)
+                            )
+                            onShowMessage("Reset expiry markdown rules to defaults (30d:10%, 14d:25%, 7d:40%)")
+                        },
+                        modifier = Modifier.testTag("expiry_rule_reset_button")
+                    ) {
+                        Icon(Icons.Default.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(strings.resetDefaults)
+                    }
+                    Button(
+                        onClick = {
+                            val newRules = editableRows.mapNotNull { (dStr, pStr) ->
+                                val d = dStr.toIntOrNull()
+                                val p = pStr.toDoubleOrNull()
+                                if (d != null && d in 1..365 && p != null && p in 1.0..95.0) {
+                                    ExpiryMarkdownRule(daysThreshold = d, discountPercent = p)
+                                } else {
+                                    null
+                                }
+                            }
+                            if (newRules.isEmpty()) {
+                                onShowMessage("Enter valid days (1-365) and discount % (1-95)")
+                            } else {
+                                val json = ExpiryMarkdownRule.toJsonString(newRules)
+                                onUpdateSettings(settings.copy(expiryMarkdownRulesJson = json))
+                                onShowMessage("Expiry markdown rules saved")
+                            }
+                        },
+                        modifier = Modifier.testTag("expiry_rule_save_button")
+                    ) {
+                        Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(strings.saveRules)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun QrWalletsSettingsCard(
+    settings: StoreSettingsEntity,
+    strings: AppStrings,
+    isAdmin: Boolean,
+    onUpdateSettings: (StoreSettingsEntity) -> Unit,
+    onShowMessage: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val wallets = remember(settings.qrWalletsJson) {
+        QrWalletConfig.parseListJson(settings.qrWalletsJson)
+    }
+    var showAddDialog by remember { mutableStateOf(false) }
+
+    SettingsSectionCard(
+        title = strings.qrWalletsSettings,
+        icon = Icons.Default.QrCode2
+    ) {
+        Text(
+            text = "Upload your store's e-wallet QR images (GCash, Maya, UPI, PayNow, etc.). Stored locally and synced across devices via Google Drive.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        if (wallets.isEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = strings.noQrWalletsConfigured,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                wallets.forEach { wallet ->
+                    val bitmap = remember(wallet.imageBase64) {
+                        QrImageCodec.decodeBase64ToBitmap(wallet.imageBase64)?.asImageBitmap()
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_qr_wallet_item_${wallet.id}")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color.White)
+                                    .border(1.dp, Color(0xFFCBD5E1), RoundedCornerShape(8.dp)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (bitmap != null) {
+                                    Image(
+                                        bitmap = bitmap,
+                                        contentDescription = "${wallet.name} QR code",
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(3.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.Default.QrCode2,
+                                        contentDescription = null,
+                                        tint = Color(0xFF0F172A)
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = wallet.name,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (wallet.accountNote.isNotBlank()) {
+                                    Text(
+                                        text = wallet.accountNote,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            if (isAdmin) {
+                                IconButton(
+                                    onClick = {
+                                        val updated = wallets.filterNot { it.id == wallet.id }
+                                        onUpdateSettings(
+                                            settings.copy(qrWalletsJson = QrWalletConfig.toJsonString(updated))
+                                        )
+                                        onShowMessage("Removed ${wallet.name} QR")
+                                    },
+                                    modifier = Modifier.testTag("delete_qr_wallet_${wallet.id}")
+                                ) {
+                                    Icon(
+                                        Icons.Default.DeleteOutline,
+                                        contentDescription = "Delete ${wallet.name} QR",
+                                        tint = DangerRed
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (isAdmin) {
+            Button(
+                onClick = { showAddDialog = true },
+                enabled = wallets.size < QrWalletConfig.MAX_WALLETS,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("settings_add_qr_wallet_button")
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("${strings.addQrWallet} (${wallets.size}/${QrWalletConfig.MAX_WALLETS})", fontWeight = FontWeight.Bold)
+            }
+        } else {
+            Text(
+                text = "Sign in with an Admin PIN to add or remove QR e-wallet images.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+
+    if (showAddDialog) {
+        var walletName by remember { mutableStateOf("") }
+        var accountNote by remember { mutableStateOf("") }
+        var encodedBase64 by remember { mutableStateOf<String?>(null) }
+        var errorMsg by remember { mutableStateOf<String?>(null) }
+
+        val previewImage = remember(encodedBase64) {
+            encodedBase64?.let { QrImageCodec.decodeBase64ToBitmap(it)?.asImageBitmap() }
+        }
+
+        // Zero-permission Android Photo Picker (Google Play compliant)
+        val photoPickerLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.PickVisualMedia()
+        ) { uri ->
+            if (uri != null) {
+                val b64 = QrImageCodec.compressUriToBase64(context, uri)
+                if (b64 != null) {
+                    encodedBase64 = b64
+                    errorMsg = null
+                } else {
+                    errorMsg = "Could not read that image. Please choose a valid PNG or JPG QR screenshot."
+                }
+            }
+        }
+
+        AlertDialog(
+            onDismissRequest = { showAddDialog = false },
+            title = { Text(strings.addQrWallet, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        QrWalletConfig.presetWalletNames.forEach { preset ->
+                            FilterChip(
+                                selected = walletName.equals(preset, ignoreCase = true),
+                                onClick = {
+                                    walletName = preset
+                                    errorMsg = null
+                                },
+                                label = { Text(preset, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = walletName,
+                        onValueChange = {
+                            walletName = it.take(40)
+                            errorMsg = null
+                        },
+                        label = { Text(strings.walletNameHint) },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("qr_wallet_name_input")
+                    )
+
+                    OutlinedTextField(
+                        value = accountNote,
+                        onValueChange = { accountNote = it.take(80) },
+                        label = { Text(strings.accountNoteOptional) },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("qr_wallet_note_input")
+                    )
+
+                    OutlinedButton(
+                        onClick = {
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("qr_wallet_pick_image_button")
+                    ) {
+                        Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (previewImage == null) strings.pickQrImage else "Change QR Image")
+                    }
+
+                    if (previewImage != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(160.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.White)
+                                .border(1.dp, Color(0xFFCBD5E1), RoundedCornerShape(12.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Image(
+                                bitmap = previewImage,
+                                contentDescription = "Selected QR preview",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(8.dp)
+                            )
+                        }
+                    }
+
+                    if (errorMsg != null) {
+                        Text(errorMsg!!, color = DangerRed, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val cleanName = walletName.trim()
+                        val b64 = encodedBase64
+                        if (cleanName.isBlank()) {
+                            errorMsg = "Enter a wallet name (e.g. GCash, Maya, UPI)"
+                            return@Button
+                        }
+                        if (b64.isNullOrBlank()) {
+                            errorMsg = "Please select your QR code image"
+                            return@Button
+                        }
+                        val newWallet = QrWalletConfig(
+                            id = "qr_${UUID.randomUUID().toString().replace("-", "").take(10)}",
+                            name = cleanName,
+                            accountNote = accountNote.trim(),
+                            imageBase64 = b64,
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                        val updated = (wallets + newWallet).take(QrWalletConfig.MAX_WALLETS)
+                        onUpdateSettings(settings.copy(qrWalletsJson = QrWalletConfig.toJsonString(updated)))
+                        showAddDialog = false
+                        onShowMessage("Saved ${newWallet.name} QR e-wallet")
+                    },
+                    modifier = Modifier.testTag("qr_wallet_save_button")
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+

@@ -34,7 +34,8 @@ data class ProductEntity(
     val minStock: Double,
     val unit: String,
     val expiryDateEpochMs: Long? = null,
-    val updatedAtMs: Long = System.currentTimeMillis()
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val photoBase64: String? = null
 )
 
 @Entity(tableName = "stock_logs")
@@ -73,7 +74,17 @@ data class SaleEntity(
     val status: String, // COMPLETED, PARTIAL_REFUND, REFUNDED
     val refundedAmount: Double = 0.0,
     val timestampMs: Long = System.currentTimeMillis(),
-    val notes: String? = null
+    val notes: String? = null,
+    val totalCost: Double = 0.0,
+    val creditDueDateEpochMs: Long? = null,
+    val creditPaidAmount: Double = 0.0,
+    val qrPaid: Double = 0.0,
+    val qrWalletName: String? = null,
+    val loyaltyPhone: String? = null,
+    val loyaltyEarned: Double = 0.0,
+    val loyaltyRedeemed: Double = 0.0,
+    val loyaltyDiscountAmount: Double = 0.0,
+    val loyaltyBalanceAfter: Double? = null
 ) {
     val parsedItems: List<SaleLineItem>
         get() = SaleLineItem.listFromJsonString(itemsJson)
@@ -89,6 +100,18 @@ data class SaleEntity(
 
     val orderDiscountTypeEnum: DiscountType
         get() = DiscountType.entries.firstOrNull { it.name == orderDiscountType } ?: DiscountType.NONE
+
+    val remainingCreditBalance: Double
+        get() = if (creditAmount <= 0.0 || creditStatus == CreditStatus.PAID.name) {
+            0.0
+        } else {
+            (creditAmount - refundedAmount - creditPaidAmount).coerceAtLeast(0.0)
+        }
+
+    fun isCreditOverdue(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val due = creditDueDateEpochMs ?: return false
+        return creditStatus == CreditStatus.UNPAID.name && remainingCreditBalance > 0.005 && due < nowMs
+    }
 }
 
 @Entity(tableName = "held_orders")
@@ -115,7 +138,19 @@ data class StoreSettingsEntity(
     val paperWidthMm: Int = 58,
     val bluetoothPrinterAddress: String? = null,
     val bluetoothPrinterName: String? = null,
-    val smsTemplate: String = "Thank you for shopping at {store}! Receipt #{receipt}. Items: {items}. Unpaid Credit Balance: {amount}."
+    val smsTemplate: String = "Thank you for shopping at {store}! Receipt #{receipt}. Items: {items}. Unpaid Credit Balance: {amount}.",
+    val expiryMarkdownEnabled: Boolean = true,
+    val expiryMarkdownRulesJson: String = com.example.data.model.ExpiryMarkdownRule.DEFAULT_RULES_JSON,
+    val expiryAutoCartDiscount: Boolean = true,
+    val qrWalletsJson: String = "[]",
+    val dailyDigestEnabled: Boolean = false,
+    val dailyDigestHour: Int = 20,
+    val dailyDigestMinute: Int = 0,
+    val loyaltyEnabled: Boolean = false,
+    val loyaltyMode: String = "POINTS", // "POINTS" or "STAMPS"
+    val loyaltySpendPerUnit: Double = 10.0,
+    val loyaltyRewardThreshold: Double = 10.0,
+    val loyaltyRewardDiscount: Double = 5.0
 )
 
 @Entity(tableName = "sync_queue")
@@ -126,3 +161,68 @@ data class SyncQueueEntity(
     val action: String, // "UPSERT" or "DELETE"
     val createdAtMs: Long = System.currentTimeMillis()
 )
+
+@Entity(tableName = "credit_payments")
+data class CreditPaymentEntity(
+    @PrimaryKey val id: String,
+    val saleId: String,
+    val customerKey: String,
+    val customerName: String,
+    val customerPhone: String,
+    val amount: Double,
+    val paymentMethod: String, // "CASH" or "CARD"
+    val cashierName: String,
+    val notes: String? = null,
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "credit_customers")
+data class CreditCustomerEntity(
+    @PrimaryKey val customerKey: String,
+    val name: String,
+    val phone: String,
+    val creditLimit: Double? = null,
+    val blockWhenExceeded: Boolean = false,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "shifts")
+data class ShiftEntity(
+    @PrimaryKey val id: String,
+    val openedBy: String,
+    val closedBy: String? = null,
+    val openedAtMs: Long,
+    val closedAtMs: Long? = null,
+    val openingCash: Double,
+    val expectedCash: Double? = null,
+    val countedCash: Double? = null,
+    val variance: Double? = null,
+    val status: String, // "OPEN" or "CLOSED"
+    val notes: String? = null
+)
+
+@Entity(tableName = "audit_logs")
+data class AuditLogEntity(
+    @PrimaryKey val id: String,
+    val actionType: String, // VOID, REFUND, DISCOUNT, PRICE_EDIT, STOCK_ADJUST, SHIFT_OPEN, SHIFT_CLOSE
+    val entityId: String,
+    val summary: String,
+    val details: String,
+    val amountDelta: Double? = null,
+    val cashierName: String,
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "loyalty_members")
+data class LoyaltyMemberEntity(
+    @PrimaryKey val phoneKey: String,
+    val displayPhone: String,
+    val customerName: String = "",
+    val pointsBalance: Double = 0.0,
+    val lifetimeEarned: Double = 0.0,
+    val lifetimeRedeemed: Double = 0.0,
+    val visitsCount: Int = 0,
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+

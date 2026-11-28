@@ -19,14 +19,19 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ReceiptLong
+import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ReceiptLong
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sms
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -53,6 +58,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.local.CreditPaymentEntity
 import com.example.data.local.SaleEntity
 import com.example.data.local.StoreSettingsEntity
 import com.example.data.model.CreditStatus
@@ -70,37 +76,49 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private enum class HistoryFilter { ALL, UNPAID_CREDIT, PAID_CREDIT, CASH_CARD, REFUNDED }
+private enum class HistoryFilter { ALL, UNPAID_CREDIT, OVERDUE, PAID_CREDIT, QR_EWALLET, CASH_CARD, REFUNDED }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HistoryScreen(
     sales: List<SaleEntity>,
+    creditPayments: List<CreditPaymentEntity> = emptyList(),
     settings: StoreSettingsEntity,
     strings: AppStrings,
     onOpenReceipt: (SaleEntity) -> Unit,
     onResendCreditSms: (SaleEntity) -> Unit,
     onMarkCreditPaid: (SaleEntity, Boolean) -> Unit,
+    onRecordPartialCreditPayment: (SaleEntity, Double, Boolean, String?) -> Unit = { s, _, viaCard, _ -> onMarkCreditPaid(s, viaCard) },
+    onOpenCustomerLedger: (String?) -> Unit = {},
     onProcessRefund: (SaleEntity, Map<String, Double>) -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(HistoryFilter.ALL) }
-    var settlingSale by remember { mutableStateOf<SaleEntity?>(null) }
+    var paymentDialogSaleId by remember { mutableStateOf<String?>(null) }
     var refundingSale by remember { mutableStateOf<SaleEntity?>(null) }
+
+    val activePaymentSale = remember(sales, paymentDialogSaleId) {
+        paymentDialogSaleId?.let { id -> sales.firstOrNull { it.id == id } }
+    }
+    val paymentsBySaleId = remember(creditPayments) { creditPayments.groupBy { it.saleId } }
 
     val filtered = remember(sales, searchQuery, filter) {
         val q = searchQuery.trim().lowercase(Locale.US)
+        val now = System.currentTimeMillis()
         sales.filter { s ->
             val qMatch = q.isEmpty() ||
                 s.receiptNumber.lowercase(Locale.US).contains(q) ||
                 s.customerName.orEmpty().lowercase(Locale.US).contains(q) ||
                 s.customerPhone.orEmpty().lowercase(Locale.US).contains(q) ||
-                s.cashierName.lowercase(Locale.US).contains(q)
+                s.cashierName.lowercase(Locale.US).contains(q) ||
+                s.qrWalletName.orEmpty().lowercase(Locale.US).contains(q)
             val fMatch = when (filter) {
                 HistoryFilter.ALL -> true
                 HistoryFilter.UNPAID_CREDIT -> s.creditStatus == CreditStatus.UNPAID.name
+                HistoryFilter.OVERDUE -> s.isCreditOverdue(now)
                 HistoryFilter.PAID_CREDIT -> s.creditStatus == CreditStatus.PAID.name
-                HistoryFilter.CASH_CARD -> s.paymentMethod != "CREDIT"
+                HistoryFilter.QR_EWALLET -> s.paymentMethod == "QR_EWALLET" || s.qrPaid > 0.0
+                HistoryFilter.CASH_CARD -> s.cashPaid > 0.0 || s.cardPaid > 0.0
                 HistoryFilter.REFUNDED -> s.status != SaleStatus.COMPLETED.name
             }
             qMatch && fMatch
@@ -113,15 +131,33 @@ fun HistoryScreen(
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            placeholder = { Text("Search receipt #, customer, mobile, cashier...", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-            singleLine = true,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth()
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("Search receipt #, customer, mobile, cashier...", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = { onOpenCustomerLedger(null) },
+                colors = ButtonDefaults.buttonColors(containerColor = CreditPurple, contentColor = Color.White),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                modifier = Modifier
+                    .heightIn(min = 52.dp)
+                    .testTag("open_customer_ledger_button")
+            ) {
+                Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(strings.utangLedger, maxLines = 1, style = MaterialTheme.typography.labelLarge)
+            }
+        }
 
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -143,9 +179,30 @@ fun HistoryScreen(
                 modifier = Modifier.testTag("history_unpaid_credit_filter")
             )
             FilterChip(
+                selected = filter == HistoryFilter.OVERDUE,
+                onClick = { filter = HistoryFilter.OVERDUE },
+                leadingIcon = {
+                    val overdueCount = sales.count { it.isCreditOverdue() }
+                    if (overdueCount > 0) {
+                        Icon(Icons.Default.Warning, contentDescription = null, modifier = Modifier.size(15.dp), tint = DangerRed)
+                    }
+                },
+                label = {
+                    val count = sales.count { it.isCreditOverdue() }
+                    Text("${strings.overdue} ($count)")
+                },
+                modifier = Modifier.testTag("history_overdue_filter")
+            )
+            FilterChip(
                 selected = filter == HistoryFilter.PAID_CREDIT,
                 onClick = { filter = HistoryFilter.PAID_CREDIT },
                 label = { Text(strings.paidCredit) }
+            )
+            FilterChip(
+                selected = filter == HistoryFilter.QR_EWALLET,
+                onClick = { filter = HistoryFilter.QR_EWALLET },
+                label = { Text(strings.qrEwallet) },
+                modifier = Modifier.testTag("history_qr_ewallet_filter")
             )
             FilterChip(
                 selected = filter == HistoryFilter.CASH_CARD,
@@ -162,7 +219,7 @@ fun HistoryScreen(
         if (filtered.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Default.ReceiptLong, contentDescription = null, modifier = Modifier.size(44.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))
+                    Icon(Icons.AutoMirrored.Filled.ReceiptLong, contentDescription = null, modifier = Modifier.size(44.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))
                     Spacer(Modifier.height(6.dp))
                     Text("No transactions found", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -176,11 +233,16 @@ fun HistoryScreen(
                 items(filtered, key = { it.id }) { sale ->
                     HistorySaleCard(
                         sale = sale,
+                        paymentCount = paymentsBySaleId[sale.id]?.size ?: 0,
                         currencyCode = settings.currencyCode,
                         strings = strings,
                         onOpenReceipt = { onOpenReceipt(sale) },
                         onResendSms = { onResendCreditSms(sale) },
-                        onMarkPaid = { settlingSale = sale },
+                        onOpenPaymentOrHistory = { paymentDialogSaleId = sale.id },
+                        onOpenCustomerLedger = {
+                            val key = PosCalculations.normalizeCustomerKey(sale.customerName, sale.customerPhone)
+                            onOpenCustomerLedger(if (key == "unknown") null else key)
+                        },
                         onRefund = { refundingSale = sale }
                     )
                 }
@@ -188,36 +250,17 @@ fun HistoryScreen(
         }
     }
 
-    // Mark Credit Paid Dialog
-    settlingSale?.let { sale ->
-        var paidViaCard by remember { mutableStateOf(false) }
-        AlertDialog(
-            onDismissRequest = { settlingSale = null },
-            title = { Text("Mark Credit as Paid") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "${sale.customerName ?: "Customer"} • ${SupportedLocales.formatMoney(sale.creditAmount, settings.currencyCode)}",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text("Select how the customer settled this credit:", style = MaterialTheme.typography.bodySmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(selected = !paidViaCard, onClick = { paidViaCard = false }, label = { Text("Cash") })
-                        FilterChip(selected = paidViaCard, onClick = { paidViaCard = true }, label = { Text("Card") })
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        onMarkCreditPaid(sale, paidViaCard)
-                        settlingSale = null
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = SuccessGreen, contentColor = Color.White)
-                ) { Text("Confirm Paid") }
-            },
-            dismissButton = { TextButton(onClick = { settlingSale = null }) { Text("Cancel") } }
+    // Partial / Full Credit Payment & Payment History Dialog
+    activePaymentSale?.let { sale ->
+        PartialPaymentAndHistoryDialog(
+            sale = sale,
+            salePayments = paymentsBySaleId[sale.id].orEmpty(),
+            currencyCode = settings.currencyCode,
+            strings = strings,
+            onDismiss = { paymentDialogSaleId = null },
+            onRecordPayment = { amount, paidViaCard, note ->
+                onRecordPartialCreditPayment(sale, amount, paidViaCard, note)
+            }
         )
     }
 
@@ -239,14 +282,17 @@ fun HistoryScreen(
 @Composable
 private fun HistorySaleCard(
     sale: SaleEntity,
+    paymentCount: Int,
     currencyCode: String,
     strings: AppStrings,
     onOpenReceipt: () -> Unit,
     onResendSms: () -> Unit,
-    onMarkPaid: () -> Unit,
+    onOpenPaymentOrHistory: () -> Unit,
+    onOpenCustomerLedger: () -> Unit,
     onRefund: () -> Unit
 ) {
     val fmt = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US) }
+    val dateFmt = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
     val itemsSummary = remember(sale.itemsJson) {
         sale.parsedItems.joinToString(", ") { "${it.name} (${SmsHelper.formatQuantity(it.quantity)} ${it.unit})" }
     }
@@ -309,10 +355,19 @@ private fun HistorySaleCard(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                val pmColor = if (sale.paymentMethod == "CREDIT") CreditPurple else MaterialTheme.colorScheme.secondary
+                val pmColor = when (sale.paymentMethod) {
+                    "CREDIT" -> CreditPurple
+                    "QR_EWALLET" -> Color(0xFF0D9488)
+                    else -> MaterialTheme.colorScheme.secondary
+                }
+                val pmLabel = if (sale.paymentMethod == "QR_EWALLET") {
+                    "${strings.qrEwallet}${sale.qrWalletName?.let { " • $it" }.orEmpty()}"
+                } else {
+                    sale.paymentMethod
+                }
                 Surface(shape = RoundedCornerShape(6.dp), color = pmColor.copy(alpha = 0.14f)) {
                     Text(
-                        text = sale.paymentMethod,
+                        text = pmLabel,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
                         color = pmColor,
@@ -340,6 +395,34 @@ private fun HistorySaleCard(
                         )
                     }
                 }
+                if (sale.isCreditOverdue()) {
+                    Surface(shape = RoundedCornerShape(6.dp), color = DangerRed) {
+                        Text(
+                            text = strings.overdue,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+                sale.creditDueDateEpochMs?.let { due ->
+                    if (sale.creditAmount > 0.0) {
+                        val overdue = sale.isCreditOverdue()
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = (if (overdue) DangerRed else WarningAmber).copy(alpha = 0.14f)
+                        ) {
+                            Text(
+                                text = "Due ${dateFmt.format(Date(due))}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (overdue) DangerRed else WarningAmber,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                }
                 if (sale.status != SaleStatus.COMPLETED.name) {
                     Surface(shape = RoundedCornerShape(6.dp), color = WarningAmber.copy(alpha = 0.16f)) {
                         Text(
@@ -353,12 +436,39 @@ private fun HistorySaleCard(
                 }
             }
 
+            if (sale.paymentMethod == "SPLIT") {
+                val breakdown = buildList {
+                    if (sale.cashPaid > 0.0) add("${strings.cash}: ${SupportedLocales.formatMoney(sale.cashPaid, currencyCode)}")
+                    if (sale.cardPaid > 0.0) add("${strings.card}: ${SupportedLocales.formatMoney(sale.cardPaid, currencyCode)}")
+                    if (sale.creditAmount > 0.0) add("${strings.creditUtang}: ${SupportedLocales.formatMoney(sale.creditAmount, currencyCode)}")
+                }.joinToString(" • ")
+                if (breakdown.isNotBlank()) {
+                    Text(
+                        text = breakdown,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            if (sale.creditAmount > 0.0 && sale.creditPaidAmount > 0.005) {
+                Text(
+                    text = "Paid: ${SupportedLocales.formatMoney(sale.creditPaidAmount, currencyCode)} • ${strings.balanceDue}: ${SupportedLocales.formatMoney(sale.remainingCreditBalance, currencyCode)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (sale.remainingCreditBalance > 0.005) DangerRed else SuccessGreen
+                )
+            }
+
             if (!sale.customerName.isNullOrBlank()) {
                 Text(
                     text = "Customer: ${sale.customerName} (${sale.customerPhone.orEmpty()})",
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = CreditPurple
+                    color = CreditPurple,
+                    modifier = Modifier.clickable { onOpenCustomerLedger() }
                 )
             }
 
@@ -380,12 +490,12 @@ private fun HistorySaleCard(
                     onClick = onOpenReceipt,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                 ) {
-                    Icon(Icons.Default.ReceiptLong, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Icon(Icons.AutoMirrored.Filled.ReceiptLong, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Receipt", style = MaterialTheme.typography.labelSmall)
                 }
 
-                if (sale.paymentMethod == "CREDIT" && !sale.customerPhone.isNullOrBlank()) {
+                if (sale.creditAmount > 0.0 && !sale.customerPhone.isNullOrBlank()) {
                     OutlinedButton(
                         onClick = onResendSms,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
@@ -398,13 +508,26 @@ private fun HistorySaleCard(
 
                 if (sale.creditStatus == CreditStatus.UNPAID.name && sale.status != SaleStatus.REFUNDED.name) {
                     Button(
-                        onClick = onMarkPaid,
+                        onClick = onOpenPaymentOrHistory,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = SuccessGreen, contentColor = Color.White)
+                        colors = ButtonDefaults.buttonColors(containerColor = SuccessGreen, contentColor = Color.White),
+                        modifier = Modifier.testTag("history_record_payment_${sale.id}")
                     ) {
-                        Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Icon(Icons.Default.Payments, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text(strings.markPaid, style = MaterialTheme.typography.labelSmall)
+                        Text(
+                            text = if (paymentCount > 0) "${strings.recordPayment} ($paymentCount)" else strings.recordPayment,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                } else if (sale.creditAmount > 0.0 && paymentCount > 0) {
+                    OutlinedButton(
+                        onClick = onOpenPaymentOrHistory,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(15.dp), tint = CreditPurple)
+                        Spacer(Modifier.width(4.dp))
+                        Text("${strings.paymentHistory} ($paymentCount)", style = MaterialTheme.typography.labelSmall)
                     }
                 }
 

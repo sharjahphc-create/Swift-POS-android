@@ -4,8 +4,11 @@ import android.app.Activity
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -17,13 +20,17 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ReceiptLong
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PointOfSale
-import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -36,9 +43,11 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarVisuals
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -64,12 +73,18 @@ import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.local.SaleEntity
+import com.example.data.model.SmartRestockEngine
 import com.example.data.model.StaffRole
-import com.example.data.remote.GoogleAuthHelper
+import com.example.data.model.ZReportSummary
+import com.example.data.remote.DriveAuthOutcome
+import com.example.data.remote.GoogleDriveAuthManager
 import com.example.i18n.SupportedLocales
 import com.example.i18n.Translations
+import com.example.ui.screens.AskStoreScreen
+import com.example.ui.screens.AuditLogScreen
 import com.example.ui.screens.CameraBarcodeScannerDialog
 import com.example.ui.screens.CheckoutDialog
+import com.example.ui.screens.CustomerLedgerScreen
 import com.example.ui.screens.ExpiryAlertsDialog
 import com.example.ui.screens.ExpiryWarningBanner
 import com.example.ui.screens.HistoryScreen
@@ -77,9 +92,13 @@ import com.example.ui.screens.InventoryScreen
 import com.example.ui.screens.PinLockScreen
 import com.example.ui.screens.RegisterScreen
 import com.example.ui.screens.ReportsScreen
+import com.example.ui.screens.RestockListScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.ShiftDrawerScreen
+import com.example.ui.screens.ShiftStatusPill
 import com.example.ui.screens.SyncStatusPill
 import com.example.ui.screens.TaxInvoiceReceiptDialog
+import com.example.ui.screens.ZReportDialog
 import com.example.ui.theme.SwiftPosTheme
 import com.example.util.SmsHelper
 import com.example.util.SmsSendResult
@@ -122,40 +141,126 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
     val orderDiscountValue by viewModel.orderDiscountValue.collectAsStateWithLifecycle()
     val expiryAlerts by viewModel.expiryAlerts.collectAsStateWithLifecycle()
     val recentCreditCustomers by viewModel.recentCreditCustomers.collectAsStateWithLifecycle()
+    val creditPayments by viewModel.creditPayments.collectAsStateWithLifecycle()
+    val creditCustomers by viewModel.creditCustomers.collectAsStateWithLifecycle()
+    val customerLedgerAccounts by viewModel.customerLedgerAccounts.collectAsStateWithLifecycle()
+    val shifts by viewModel.shifts.collectAsStateWithLifecycle()
+    val activeOpenShift by viewModel.activeOpenShift.collectAsStateWithLifecycle()
+    val auditLogs by viewModel.auditLogs.collectAsStateWithLifecycle()
+    val loyaltyMembers by viewModel.loyaltyMembers.collectAsStateWithLifecycle()
     val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
 
     val strings = remember(settings.languageCode) { Translations.forCode(settings.languageCode) }
     val layoutDirection = remember(settings.languageCode) { SupportedLocales.layoutDirectionFor(settings.languageCode) }
 
     var activeTab by remember { mutableStateOf(MainTab.REGISTER) }
+    var showCustomerLedger by remember { mutableStateOf(false) }
+    var selectedLedgerCustomerKey by remember { mutableStateOf<String?>(null) }
+    var showShiftDrawer by remember { mutableStateOf(false) }
+    var showAuditLog by remember { mutableStateOf(false) }
+    var showAskStore by remember { mutableStateOf(false) }
+    var showRestockList by remember { mutableStateOf(false) }
+    val urgentRestockCount = remember(products, sales) {
+        SmartRestockEngine.computeRestockReport(products, sales).urgentCount
+    }
+    var activeZReport by remember { mutableStateOf<ZReportSummary?>(null) }
     var showCheckoutDialog by remember { mutableStateOf(false) }
     var receiptSale by remember { mutableStateOf<SaleEntity?>(null) }
     var showScannerDialog by remember { mutableStateOf(false) }
     var unmatchedScannedCode by remember { mutableStateOf<String?>(null) }
+    var pendingNewProductBarcode by remember { mutableStateOf<String?>(null) }
     var showExpiryDialog by remember { mutableStateOf(false) }
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
+    var isDriveConnecting by remember { mutableStateOf(false) }
+    var pendingDriveHintEmail by remember { mutableStateOf<String?>(null) }
 
-    // Silent auto-sign-in once on startup for returning linked Google owners
-    LaunchedEffect(Unit) {
-        val cm = CredentialManager.create(context)
-        GoogleAuthHelper.attemptAutoSignIn(
-            context = context,
-            credentialManager = cm,
-            onAuthSuccess = {},
-            onUnauthenticated = {},
-            scope = scope
-        )
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+
+    val driveConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { activityResult ->
+        scope.launch {
+            val outcome = GoogleDriveAuthManager.handleConsentActivityResult(
+                context = context,
+                resultCode = activityResult.resultCode,
+                data = activityResult.data,
+                hintEmail = pendingDriveHintEmail
+            )
+            pendingDriveHintEmail = null
+            isDriveConnecting = false
+            when (outcome) {
+                is DriveAuthOutcome.Authorized -> {
+                    viewModel.emitMessage("Google Drive Sync connected (${outcome.ownerEmail})")
+                }
+                is DriveAuthOutcome.Error -> {
+                    viewModel.emitMessage(outcome.message, isWarning = true)
+                }
+                DriveAuthOutcome.Cancelled -> Unit
+                is DriveAuthOutcome.NeedsResolution -> Unit
+            }
+        }
     }
 
-    // Collect one-shot UI events (Snackbar messages, Credit SMS auto-send, Receipt modal)
+    val onConnectGoogleDrive: () -> Unit = {
+        if (!isDriveConnecting) {
+            isDriveConnecting = true
+            scope.launch {
+                when (val outcome = GoogleDriveAuthManager.connectGoogleDrive(context, credentialManager)) {
+                    is DriveAuthOutcome.Authorized -> {
+                        isDriveConnecting = false
+                        viewModel.emitMessage("Google Drive Sync connected (${outcome.ownerEmail})")
+                    }
+                    is DriveAuthOutcome.NeedsResolution -> {
+                        pendingDriveHintEmail = outcome.hintEmail
+                        driveConsentLauncher.launch(
+                            IntentSenderRequest.Builder(outcome.pendingIntent.intentSender).build()
+                        )
+                    }
+                    DriveAuthOutcome.Cancelled -> {
+                        isDriveConnecting = false
+                    }
+                    is DriveAuthOutcome.Error -> {
+                        isDriveConnecting = false
+                        viewModel.emitMessage(outcome.message, isWarning = true)
+                    }
+                }
+            }
+        }
+    }
+
+    val onDisconnectGoogleDrive: () -> Unit = {
+        if (currentStaff?.staffRole != StaffRole.ADMIN) {
+            viewModel.emitMessage("Admin access required to disconnect Google Drive", isWarning = true)
+        } else {
+            scope.launch {
+                GoogleDriveAuthManager.signOut(
+                    context = context,
+                    credentialManager = credentialManager,
+                    onBeforeSignOut = { viewModel.stopDriveSyncSession() }
+                )
+                viewModel.emitMessage("Disconnected Google Drive (Local offline mode active)")
+            }
+        }
+    }
+
+    // Silent Google Drive session restore on startup for previously linked owners
+    LaunchedEffect(Unit) {
+        GoogleDriveAuthManager.trySilentRestore(context)
+    }
+
+    // Collect one-shot UI events (Top notice banners, Credit SMS auto-send, Receipt modal)
     LaunchedEffect(viewModel) {
         viewModel.events.collect { event ->
             when (event) {
                 is PosUiEvent.ShowMessage -> {
                     scope.launch {
+                        snackbarHostState.currentSnackbarData?.dismiss()
                         snackbarHostState.showSnackbar(
-                            message = event.message,
-                            duration = if (event.isWarning) SnackbarDuration.Long else SnackbarDuration.Short
+                            SwiftPosSnackbarVisuals(
+                                message = event.message,
+                                isWarning = event.isWarning,
+                                duration = if (event.isWarning) SnackbarDuration.Long else SnackbarDuration.Short
+                            )
                         )
                     }
                 }
@@ -169,15 +274,25 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                         is SmsSendResult.OpenedComposer -> "Opened SMS composer for ${result.phone}"
                         is SmsSendResult.Failed -> "SMS notice error: ${result.reason}"
                     }
-                    scope.launch { snackbarHostState.showSnackbar(msg) }
+                    scope.launch {
+                        snackbarHostState.currentSnackbarData?.dismiss()
+                        snackbarHostState.showSnackbar(
+                            SwiftPosSnackbarVisuals(
+                                message = msg,
+                                isWarning = result is SmsSendResult.Failed,
+                                duration = SnackbarDuration.Short
+                            )
+                        )
+                    }
                 }
             }
         }
     }
 
     // Hardware Back handling across tabs & double-back to exit at root
-    BackHandler(enabled = currentStaff != null) {
+    BackHandler(enabled = currentStaff != null && !showCustomerLedger && !showShiftDrawer && !showAuditLog && !showAskStore && !showRestockList) {
         when {
+            activeZReport != null -> activeZReport = null
             showCheckoutDialog -> showCheckoutDialog = false
             receiptSale != null -> receiptSale = null
             showScannerDialog -> {
@@ -193,9 +308,13 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                 } else {
                     lastBackPressMs = now
                     scope.launch {
+                        snackbarHostState.currentSnackbarData?.dismiss()
                         snackbarHostState.showSnackbar(
-                            message = strings.pressBackAgainToExit,
-                            duration = SnackbarDuration.Short
+                            SwiftPosSnackbarVisuals(
+                                message = strings.pressBackAgainToExit,
+                                isWarning = false,
+                                duration = SnackbarDuration.Short
+                            )
                         )
                     }
                 }
@@ -212,17 +331,18 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                         settings = settings,
                         strings = strings,
                         syncStatus = syncStatus,
+                        isDriveConnecting = isDriveConnecting,
                         onLoginPin = { pin, cb -> viewModel.loginWithPin(pin, cb) },
                         onChangeLanguage = { code -> viewModel.updateSettings(settings.copy(languageCode = code)) },
                         onToggleTheme = {
                             val next = if (settings.darkThemeMode == "DARK") "LIGHT" else "DARK"
                             viewModel.updateSettings(settings.copy(darkThemeMode = next))
                         },
-                        onGoogleAuthMessage = { msg -> viewModel.emitMessage(msg) }
+                        onConnectGoogleDrive = onConnectGoogleDrive
                     )
-                    SnackbarHost(
+                    TopNoticeSnackbarHost(
                         hostState = snackbarHostState,
-                        modifier = Modifier.align(Alignment.BottomCenter)
+                        modifier = Modifier.align(Alignment.TopCenter)
                     )
                 }
             } else {
@@ -230,7 +350,7 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                     buildList {
                         add(NavEntry(MainTab.REGISTER, strings.registerTab, Icons.Default.PointOfSale))
                         add(NavEntry(MainTab.INVENTORY, strings.inventoryTab, Icons.Default.Inventory2))
-                        add(NavEntry(MainTab.HISTORY, strings.historyTab, Icons.Default.ReceiptLong))
+                        add(NavEntry(MainTab.HISTORY, strings.historyTab, Icons.AutoMirrored.Filled.ReceiptLong))
                         if (staff.staffRole == StaffRole.ADMIN) {
                             add(NavEntry(MainTab.REPORTS, strings.reportsTab, Icons.Default.BarChart))
                         }
@@ -248,7 +368,6 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
 
                     Scaffold(
                         contentWindowInsets = WindowInsets.safeDrawing,
-                        snackbarHost = { SnackbarHost(snackbarHostState) },
                         topBar = {
                             TopAppBar(
                                 colors = TopAppBarDefaults.topAppBarColors(
@@ -272,10 +391,47 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                     }
                                 },
                                 actions = {
+                                    if (staff.staffRole == StaffRole.ADMIN) {
+                                        IconButton(
+                                            onClick = {
+                                                showCustomerLedger = false
+                                                showShiftDrawer = false
+                                                showAuditLog = false
+                                                showRestockList = false
+                                                showAskStore = true
+                                            },
+                                            modifier = Modifier.testTag("header_ask_store_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.AutoAwesome,
+                                                contentDescription = strings.askYourStore,
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    }
+                                    ShiftStatusPill(
+                                        activeShift = activeOpenShift,
+                                        strings = strings,
+                                        onClick = {
+                                            showCustomerLedger = false
+                                            showAuditLog = false
+                                            showAskStore = false
+                                            showRestockList = false
+                                            showShiftDrawer = true
+                                        },
+                                        modifier = Modifier.padding(end = 4.dp)
+                                    )
                                     SyncStatusPill(
                                         syncStatus = syncStatus,
                                         strings = strings,
-                                        onClick = { activeTab = MainTab.SETTINGS }
+                                        onClick = {
+                                            showCustomerLedger = false
+                                            showShiftDrawer = false
+                                            showAuditLog = false
+                                            showAskStore = false
+                                            showRestockList = false
+                                            activeTab = MainTab.SETTINGS
+                                        }
                                     )
                                     IconButton(
                                         onClick = { showExpiryDialog = true },
@@ -311,8 +467,15 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                 NavigationBar {
                                     navItems.forEach { item ->
                                         NavigationBarItem(
-                                            selected = activeTab == item.tab,
-                                            onClick = { activeTab = item.tab },
+                                            selected = !showCustomerLedger && !showShiftDrawer && !showAuditLog && !showAskStore && !showRestockList && activeTab == item.tab,
+                                            onClick = {
+                                                showCustomerLedger = false
+                                                showShiftDrawer = false
+                                                showAuditLog = false
+                                                showAskStore = false
+                                                showRestockList = false
+                                                activeTab = item.tab
+                                            },
                                             icon = { Icon(item.icon, contentDescription = item.label) },
                                             label = {
                                                 Text(
@@ -337,8 +500,15 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                 NavigationRail {
                                     navItems.forEach { item ->
                                         NavigationRailItem(
-                                            selected = activeTab == item.tab,
-                                            onClick = { activeTab = item.tab },
+                                            selected = !showCustomerLedger && !showShiftDrawer && !showAuditLog && !showAskStore && !showRestockList && activeTab == item.tab,
+                                            onClick = {
+                                                showCustomerLedger = false
+                                                showShiftDrawer = false
+                                                showAuditLog = false
+                                                showAskStore = false
+                                                showRestockList = false
+                                                activeTab = item.tab
+                                            },
                                             icon = { Icon(item.icon, contentDescription = item.label) },
                                             label = { Text(item.label, maxLines = 1) },
                                             modifier = Modifier.testTag("rail_tab_${item.tab.name.lowercase()}")
@@ -357,7 +527,86 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                 }
 
                                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                                    when (activeTab) {
+                                    if (showRestockList) {
+                                        RestockListScreen(
+                                            products = products,
+                                            sales = sales,
+                                            settings = settings,
+                                            strings = strings,
+                                            isAdmin = staff.staffRole == StaffRole.ADMIN,
+                                            onBack = { showRestockList = false },
+                                            onApplyRestock = { prodId, qty, reason ->
+                                                viewModel.adjustStock(prodId, qty, reason)
+                                            },
+                                            onStatusMessage = { viewModel.emitMessage(it) }
+                                        )
+                                    } else if (showAskStore) {
+                                        AskStoreScreen(
+                                            staffRole = staff.staffRole,
+                                            products = products,
+                                            sales = sales,
+                                            creditPayments = creditPayments,
+                                            creditCustomers = creditCustomers,
+                                            settings = settings,
+                                            strings = strings,
+                                            onBack = { showAskStore = false },
+                                            onStatusMessage = { viewModel.emitMessage(it) }
+                                        )
+                                    } else if (showAuditLog) {
+                                        AuditLogScreen(
+                                            staffRole = staff.staffRole,
+                                            auditLogs = auditLogs,
+                                            settings = settings,
+                                            strings = strings,
+                                            onBack = { showAuditLog = false }
+                                        )
+                                    } else if (showShiftDrawer) {
+                                        ShiftDrawerScreen(
+                                            staffRole = staff.staffRole,
+                                            shifts = shifts,
+                                            activeShift = activeOpenShift,
+                                            settings = settings,
+                                            strings = strings,
+                                            buildZReport = { sh -> viewModel.buildZReportForShift(sh) },
+                                            onBack = { showShiftDrawer = false },
+                                            onOpenShift = { openingCash, notes ->
+                                                viewModel.openShift(openingCash, notes)
+                                            },
+                                            onCloseShift = { countedCash, notes, onClosed ->
+                                                viewModel.closeActiveShift(countedCash, notes, onClosed)
+                                            },
+                                            onViewZReport = { summary -> activeZReport = summary },
+                                            onOpenAuditLog = { showAuditLog = true }
+                                        )
+                                    } else if (showCustomerLedger) {
+                                        CustomerLedgerScreen(
+                                            accounts = customerLedgerAccounts,
+                                            sales = sales,
+                                            payments = creditPayments,
+                                            settings = settings,
+                                            strings = strings,
+                                            initialCustomerKey = selectedLedgerCustomerKey,
+                                            onBack = {
+                                                showCustomerLedger = false
+                                                selectedLedgerCustomerKey = null
+                                            },
+                                            onRecordCustomerPayment = { key, amt, viaCard, note ->
+                                                viewModel.recordCustomerLedgerPayment(key, amt, viaCard, note)
+                                            },
+                                            onSaveCreditLimit = { key, name, phone, limit, block ->
+                                                viewModel.saveCustomerCreditLimit(key, name, phone, limit, block)
+                                            },
+                                            onSendSmsReminder = { phone, body ->
+                                                val res = SmsHelper.sendCreditSms(context, phone, body)
+                                                val msg = when (res) {
+                                                    is SmsSendResult.SentDirectly -> "Overdue reminder SMS sent to ${res.phone}"
+                                                    is SmsSendResult.OpenedComposer -> "Opened SMS composer for ${res.phone}"
+                                                    is SmsSendResult.Failed -> "SMS failed: ${res.reason}"
+                                                }
+                                                viewModel.emitMessage(msg, isWarning = res is SmsSendResult.Failed)
+                                            }
+                                        )
+                                    } else when (activeTab) {
                                         MainTab.REGISTER -> RegisterScreen(
                                             products = products,
                                             cartItems = cartItems,
@@ -394,15 +643,24 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                             stockLogs = stockLogs,
                                             settings = settings,
                                             strings = strings,
+                                            isAdmin = staff.staffRole == StaffRole.ADMIN,
+                                            urgentRestockCount = urgentRestockCount,
                                             onSaveProduct = { viewModel.saveProduct(it) },
                                             onDeleteProduct = { viewModel.deleteProduct(it) },
                                             onAdjustStock = { id, d, r -> viewModel.adjustStock(id, d, r) },
                                             onImportProducts = { viewModel.importProducts(it) },
+                                            onOpenRestockList = { showRestockList = true },
+                                            onApplyExpiryMarkdown = { prodId, pct ->
+                                                viewModel.applyExpiryPriceMarkdown(prodId, pct)
+                                            },
+                                            pendingNewProductBarcode = pendingNewProductBarcode,
+                                            onClearPendingBarcode = { pendingNewProductBarcode = null },
                                             onShowMessage = { viewModel.emitMessage(it) }
                                         )
 
                                         MainTab.HISTORY -> HistoryScreen(
                                             sales = sales,
+                                            creditPayments = creditPayments,
                                             settings = settings,
                                             strings = strings,
                                             onOpenReceipt = { receiptSale = it },
@@ -420,6 +678,13 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                                 }
                                             },
                                             onMarkCreditPaid = { s, viaCard -> viewModel.markCreditPaid(s, viaCard) },
+                                            onRecordPartialCreditPayment = { s, amt, viaCard, note ->
+                                                viewModel.recordPartialCreditPayment(s, amt, viaCard, note)
+                                            },
+                                            onOpenCustomerLedger = { key ->
+                                                selectedLedgerCustomerKey = key
+                                                showCustomerLedger = true
+                                            },
                                             onProcessRefund = { s, map -> viewModel.processRefund(s, map) }
                                         )
 
@@ -432,6 +697,22 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                             strings = strings,
                                             computeCreditCustomers = { list, unpaid ->
                                                 viewModel.computeCreditCustomerSummaries(list, unpaid)
+                                            },
+                                            onOpenCustomerLedger = { key ->
+                                                selectedLedgerCustomerKey = key
+                                                showCustomerLedger = true
+                                            },
+                                            onOpenShiftDrawer = {
+                                                showShiftDrawer = true
+                                            },
+                                            onOpenAuditLog = {
+                                                showAuditLog = true
+                                            },
+                                            onOpenAskStore = {
+                                                showAskStore = true
+                                            },
+                                            onOpenRestockList = {
+                                                showRestockList = true
                                             }
                                         )
 
@@ -441,19 +722,34 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                             settings = settings,
                                             strings = strings,
                                             syncStatus = syncStatus,
+                                            isDriveConnecting = isDriveConnecting,
                                             onUpdateSettings = { viewModel.updateSettings(it) },
                                             onAddStaff = { n, r, p, c, cb -> viewModel.addStaff(n, r, p, c, cb) },
                                             onUpdateStaffPin = { id, p, c, cb -> viewModel.updateStaffPin(id, p, c, cb) },
                                             onDeleteStaff = { id, cb -> viewModel.deleteStaff(id, cb) },
-                                            onBeforeGoogleSignOut = { viewModel.stopCloudSyncSession() },
+                                            onConnectGoogleDrive = onConnectGoogleDrive,
+                                            onDisconnectGoogleDrive = onDisconnectGoogleDrive,
                                             onForceCloudSync = { viewModel.forceFullCloudSync() },
-                                            onShowMessage = { viewModel.emitMessage(it) }
+                                            onShowMessage = { viewModel.emitMessage(it) },
+                                            sales = sales,
+                                            creditPayments = creditPayments,
+                                            products = products,
+                                            loyaltyMembers = loyaltyMembers,
+                                            onAdjustLoyaltyBalance = { phoneKey, delta ->
+                                                viewModel.adjustLoyaltyMemberBalance(phoneKey, delta)
+                                            }
                                         )
                                     }
                                 }
                             }
                         }
                     }
+
+                    // Keep expiry warnings and status notices at the top so they never cover the bottom Checkout bar
+                    TopNoticeSnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier.align(Alignment.TopCenter)
+                    )
                 }
 
                 // Modals
@@ -464,10 +760,26 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                         settings = settings,
                         strings = strings,
                         recentCreditCustomers = recentCreditCustomers,
+                        ledgerAccounts = customerLedgerAccounts,
+                        loyaltyMembers = loyaltyMembers,
                         onDismiss = { showCheckoutDialog = false },
-                        onConfirmCheckout = { method, cash, card, cName, cPhone, notes, sendSms ->
+                        onConfirmCheckout = { method, cash, card, credit, cName, cPhone, notes, sendSms, dueDateMs, qrWalletName, loyaltyPhone, redeemLoyalty, redeemCount ->
                             showCheckoutDialog = false
-                            viewModel.completeCheckout(method, cash, card, cName, cPhone, notes, sendSms)
+                            viewModel.completeCheckout(
+                                paymentMethod = method,
+                                cashTendered = cash,
+                                cardPaid = card,
+                                creditAmount = credit,
+                                customerName = cName,
+                                customerPhone = cPhone,
+                                notes = notes,
+                                sendAutoSms = sendSms,
+                                creditDueDateEpochMs = dueDateMs,
+                                qrWalletName = qrWalletName,
+                                loyaltyPhone = loyaltyPhone,
+                                redeemLoyaltyReward = redeemLoyalty,
+                                redeemRewardCount = redeemCount
+                            )
                         }
                     )
                 }
@@ -486,6 +798,7 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                     CameraBarcodeScannerDialog(
                         products = products,
                         unmatchedBarcode = unmatchedScannedCode,
+                        createProductLabel = strings.createProductWithBarcode,
                         onDismiss = {
                             showScannerDialog = false
                             unmatchedScannedCode = null
@@ -502,6 +815,17 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                         onLinkBarcodeToProduct = { productId, code ->
                             viewModel.linkBarcodeToProduct(productId, code)
                             unmatchedScannedCode = null
+                        },
+                        onCreateNewProduct = { code ->
+                            showScannerDialog = false
+                            unmatchedScannedCode = null
+                            showCustomerLedger = false
+                            showShiftDrawer = false
+                            showAuditLog = false
+                            showAskStore = false
+                            showRestockList = false
+                            pendingNewProductBarcode = code
+                            activeTab = MainTab.INVENTORY
                         }
                     )
                 }
@@ -509,7 +833,36 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                 if (showExpiryDialog) {
                     ExpiryAlertsDialog(
                         alerts = expiryAlerts,
+                        currencyCode = settings.currencyCode,
+                        strings = strings,
+                        isAdmin = staff.staffRole == StaffRole.ADMIN,
+                        onApplyPriceMarkdown = { prodId, pct ->
+                            viewModel.applyExpiryPriceMarkdown(prodId, pct)
+                        },
+                        onAddToCartWithDiscount = { prodId, pct ->
+                            val target = products.firstOrNull { it.id == prodId }
+                            if (target != null) {
+                                viewModel.addProductToCart(target, forceExpiryDiscountPercent = pct)
+                                showExpiryDialog = false
+                                showCustomerLedger = false
+                                showShiftDrawer = false
+                                showAuditLog = false
+                                showAskStore = false
+                                showRestockList = false
+                                activeTab = MainTab.REGISTER
+                            }
+                        },
                         onDismiss = { showExpiryDialog = false }
+                    )
+                }
+
+                activeZReport?.let { summary ->
+                    ZReportDialog(
+                        summary = summary,
+                        settings = settings,
+                        strings = strings,
+                        onDismiss = { activeZReport = null },
+                        onStatusMessage = { viewModel.emitMessage(it) }
                     )
                 }
             }
@@ -522,3 +875,47 @@ private data class NavEntry(
     val label: String,
     val icon: ImageVector
 )
+
+private class SwiftPosSnackbarVisuals(
+    override val message: String,
+    val isWarning: Boolean,
+    override val actionLabel: String? = null,
+    override val withDismissAction: Boolean = true,
+    override val duration: SnackbarDuration = SnackbarDuration.Short
+) : SnackbarVisuals
+
+@Composable
+private fun TopNoticeSnackbarHost(
+    hostState: SnackbarHostState,
+    modifier: Modifier = Modifier
+) {
+    SnackbarHost(
+        hostState = hostState,
+        modifier = modifier
+            .statusBarsPadding()
+            .padding(top = 8.dp, start = 12.dp, end = 12.dp)
+            .widthIn(max = 560.dp)
+            .testTag("top_notice_snackbar_host")
+    ) { data ->
+        val isWarning = (data.visuals as? SwiftPosSnackbarVisuals)?.isWarning == true
+        val isExpired = isWarning && data.visuals.message.contains("EXPIRED", ignoreCase = true)
+        val containerColor = when {
+            isExpired -> MaterialTheme.colorScheme.error
+            isWarning -> MaterialTheme.colorScheme.tertiaryContainer
+            else -> MaterialTheme.colorScheme.inverseSurface
+        }
+        val contentColor = when {
+            isExpired -> MaterialTheme.colorScheme.onError
+            isWarning -> MaterialTheme.colorScheme.onTertiaryContainer
+            else -> MaterialTheme.colorScheme.inverseOnSurface
+        }
+        Snackbar(
+            snackbarData = data,
+            containerColor = containerColor,
+            contentColor = contentColor,
+            dismissActionContentColor = contentColor,
+            shape = RoundedCornerShape(14.dp)
+        )
+    }
+}
+
