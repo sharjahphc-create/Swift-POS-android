@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PointOfSale
 import androidx.compose.material.icons.filled.Security
@@ -58,6 +59,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.local.ExpenseEntity
 import com.example.data.local.ProductEntity
 import com.example.data.local.SaleEntity
 import com.example.data.local.StoreSettingsEntity
@@ -75,6 +77,7 @@ import com.example.ui.theme.InfoBlue
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.SuccessGreen
 import com.example.ui.theme.WarningAmber
+import com.example.util.ExpenseEngine
 import com.example.util.ExportHelper
 import com.example.util.SmsHelper
 import java.text.SimpleDateFormat
@@ -92,11 +95,14 @@ fun ReportsScreen(
     settings: StoreSettingsEntity,
     strings: AppStrings,
     computeCreditCustomers: (List<SaleEntity>, Boolean) -> List<CreditCustomerSummary>,
+    expenses: List<ExpenseEntity> = emptyList(),
     onOpenCustomerLedger: (String?) -> Unit = {},
     onOpenShiftDrawer: () -> Unit = {},
     onOpenAuditLog: () -> Unit = {},
     onOpenAskStore: () -> Unit = {},
-    onOpenRestockList: () -> Unit = {}
+    onOpenRestockList: () -> Unit = {},
+    onOpenExpenses: () -> Unit = {},
+    onOpenReceiveStock: () -> Unit = {}
 ) {
     if (staffRole != StaffRole.ADMIN) {
         Box(
@@ -157,12 +163,18 @@ fun ReportsScreen(
     val periodSales = remember(sales, periodStartMs) {
         sales.filter { it.timestampMs >= periodStartMs }
     }
+    val periodExpenses = remember(expenses, periodStartMs) {
+        expenses.filter { it.dateEpochMs >= periodStartMs }
+    }
 
     val grossSales = remember(periodSales) { periodSales.sumOf { it.total } }
     val refundedTotal = remember(periodSales) { periodSales.sumOf { it.refundedAmount } }
     val netRevenue = (grossSales - refundedTotal).coerceAtLeast(0.0)
     val profitSummary = remember(periodSales) {
         PosCalculations.calculatePeriodProfitSummary(periodSales)
+    }
+    val netProfitSummary = remember(periodSales, periodExpenses) {
+        ExpenseEngine.calculateNetProfit(periodSales, periodExpenses)
     }
     val profitTrend = remember(periodSales) {
         PosCalculations.calculateProfitTrend(periodSales, bucketLimit = 7)
@@ -324,13 +336,32 @@ fun ReportsScreen(
                         Spacer(Modifier.width(4.dp))
                         Text(strings.restockList, style = MaterialTheme.typography.labelSmall, color = WarningAmber)
                     }
+                    OutlinedButton(
+                        onClick = onOpenExpenses,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("reports_open_expenses_button")
+                    ) {
+                        Icon(Icons.Default.Payments, contentDescription = null, modifier = Modifier.size(15.dp), tint = DangerRed)
+                        Spacer(Modifier.width(4.dp))
+                        Text(strings.expensesTitle, style = MaterialTheme.typography.labelSmall, color = DangerRed)
+                    }
+                    OutlinedButton(
+                        onClick = onOpenReceiveStock,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("reports_open_receive_stock_button")
+                    ) {
+                        Icon(Icons.Default.LocalShipping, contentDescription = null, modifier = Modifier.size(15.dp), tint = SuccessGreen)
+                        Spacer(Modifier.width(4.dp))
+                        Text(strings.suppliersPayablesTitle, style = MaterialTheme.typography.labelSmall, color = SuccessGreen)
+                    }
                 }
             }
         }
 
-        // Responsive KPI Metric Grid (2 columns on phone, 3 columns on wide tablet)
+        // Responsive KPI Metric Grid (2 columns on phone, 4 columns on wide tablet)
         item {
             val profitColor = if (profitSummary.grossProfit >= 0.0) SuccessGreen else DangerRed
+            val netProfitColor = if (netProfitSummary.netProfit >= 0.0) SuccessGreen else DangerRed
             val marginFormatted = String.format(Locale.US, "%.1f%%", profitSummary.marginPercent)
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (isTabletWide) {
@@ -355,8 +386,24 @@ fun ReportsScreen(
                                 .weight(1f)
                                 .testTag("report_kpi_gross_profit")
                         )
+                        ReportKpiCard(
+                            title = strings.totalExpenses,
+                            value = SupportedLocales.formatMoney(netProfitSummary.totalExpenses, currency),
+                            accent = DangerRed,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("report_kpi_total_expenses")
+                        )
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        ReportKpiCard(
+                            title = strings.netProfit,
+                            value = SupportedLocales.formatMoney(netProfitSummary.netProfit, currency),
+                            accent = netProfitColor,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("report_kpi_net_profit")
+                        )
                         ReportKpiCard(
                             title = strings.profitMargin,
                             value = marginFormatted,
@@ -374,7 +421,7 @@ fun ReportsScreen(
                         ReportKpiCard(
                             title = strings.unpaidCreditsTotal,
                             value = SupportedLocales.formatMoney(unpaidCreditTotal, currency),
-                            accent = DangerRed,
+                            accent = WarningAmber,
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -403,6 +450,24 @@ fun ReportsScreen(
                                 .testTag("report_kpi_gross_profit")
                         )
                         ReportKpiCard(
+                            title = strings.totalExpenses,
+                            value = SupportedLocales.formatMoney(netProfitSummary.totalExpenses, currency),
+                            accent = DangerRed,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("report_kpi_total_expenses")
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        ReportKpiCard(
+                            title = strings.netProfit,
+                            value = SupportedLocales.formatMoney(netProfitSummary.netProfit, currency),
+                            accent = netProfitColor,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("report_kpi_net_profit")
+                        )
+                        ReportKpiCard(
                             title = strings.profitMargin,
                             value = marginFormatted,
                             accent = CreditPurple,
@@ -421,9 +486,181 @@ fun ReportsScreen(
                         ReportKpiCard(
                             title = strings.unpaidCreditsTotal,
                             value = SupportedLocales.formatMoney(unpaidCreditTotal, currency),
-                            accent = DangerRed,
+                            accent = WarningAmber,
                             modifier = Modifier.weight(1f)
                         )
+                    }
+                }
+            }
+        }
+
+        // Net Profit & Expense Category Breakdown Card
+        item {
+            val netProfitColor = if (netProfitSummary.netProfit >= 0.0) SuccessGreen else DangerRed
+            val breakdownPalette = listOf(
+                DangerRed,
+                WarningAmber,
+                CreditPurple,
+                InfoBlue,
+                Color(0xFF0D9488),
+                SuccessGreen
+            )
+            ReportCard(title = strings.expenseBreakdownTitle) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = strings.salesProfit,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = SupportedLocales.formatMoney(netProfitSummary.salesGrossProfit, currency),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    color = SuccessGreen
+                                )
+                            }
+                            Text(
+                                text = "−",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(
+                                    text = strings.totalExpenses,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = SupportedLocales.formatMoney(netProfitSummary.totalExpenses, currency),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    color = DangerRed
+                                )
+                            }
+                            Text(
+                                text = "=",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                horizontalAlignment = Alignment.End
+                            ) {
+                                Text(
+                                    text = strings.netProfit,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = SupportedLocales.formatMoney(netProfitSummary.netProfit, currency),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    color = netProfitColor
+                                )
+                            }
+                        }
+                    }
+
+                    if (netProfitSummary.expenseBreakdown.isEmpty()) {
+                        Text(
+                            text = strings.noExpensesMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            netProfitSummary.expenseBreakdown.forEachIndexed { idx, row ->
+                                val barColor = breakdownPalette[idx % breakdownPalette.size]
+                                val fraction = (row.sharePercent / 100.0).toFloat().coerceIn(0.02f, 1f)
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(8.dp)
+                                                    .clip(CircleShape)
+                                                    .background(barColor)
+                                            )
+                                            Text(
+                                                text = "${row.category} (${row.count})",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Text(
+                                            text = "${SupportedLocales.formatMoney(row.totalAmount, currency)} (${String.format(Locale.US, "%.0f%%", row.sharePercent)})",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(7.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(fraction)
+                                                .height(7.dp)
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(barColor)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        OutlinedButton(
+                            onClick = onOpenExpenses,
+                            modifier = Modifier.testTag("reports_manage_expenses_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Payments,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = DangerRed
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(strings.manageExpensesButton)
+                        }
                     }
                 }
             }
@@ -668,9 +905,15 @@ fun ReportsScreen(
                         if (lowStockProducts.isNotEmpty() && expiryAlerts.isNotEmpty()) {
                             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                         }
-                        expiryAlerts.take(4).forEach { e ->
+                        expiryAlerts.take(6).forEach { e ->
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(e.productName, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                Text(
+                                    "${e.productName} (${SmsHelper.formatQuantity(e.stock)} ${e.unit})",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
                                 Text(
                                     if (e.isExpired) "EXPIRED" else "Exp in ${e.daysRemaining}d",
                                     style = MaterialTheme.typography.labelSmall,

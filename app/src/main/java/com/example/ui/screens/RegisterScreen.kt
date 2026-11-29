@@ -357,7 +357,7 @@ fun RegisterScreen(
                                 .weight(1f)
                         ) {
                             items(filteredProducts, key = { it.id }) { product ->
-                                val inCartQty = cartItems.firstOrNull { it.productId == product.id }?.quantity ?: 0.0
+                                val inCartQty = cartItems.filter { it.productId == product.id }.sumOf { it.quantity }
                                 ProductRegisterCard(
                                     product = product,
                                     inCartQty = inCartQty,
@@ -648,7 +648,10 @@ fun RegisterScreen(
                                         }) {
                                             Icon(Icons.Default.Restore, contentDescription = "Resume", tint = SuccessGreen)
                                         }
-                                        IconButton(onClick = { onDeleteHeldOrder(order.id) }) {
+                                        IconButton(onClick = {
+                                            showHeldOrdersDialog = false
+                                            onDeleteHeldOrder(order.id)
+                                        }) {
                                             Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = DangerRed)
                                         }
                                     }
@@ -673,7 +676,7 @@ fun RegisterScreen(
             currencyCode = settings.currencyCode,
             onDismiss = { editingItemDiscount = null },
             onSave = { type, value ->
-                onUpdateItemDiscount(item.productId, type, value)
+                onUpdateItemDiscount(item.lineKey, type, value)
                 editingItemDiscount = null
             }
         )
@@ -919,7 +922,9 @@ private fun CartPanelContent(
                     .heightIn(max = 310.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(cartItems, key = { it.productId }) { item ->
+                val cartDateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+                items(cartItems, key = { it.lineKey }) { item ->
+                    val isSplitProduct = cartItems.count { it.productId == item.productId } > 1
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
@@ -947,6 +952,13 @@ private fun CartPanelContent(
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                    if (item.expiryDateEpochMs != null && (isSplitProduct || item.discountValue > 0.0)) {
+                                        Text(
+                                            text = "Exp: ${cartDateFmt.format(Date(item.expiryDateEpochMs))}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = WarningAmber
+                                        )
+                                    }
                                 }
                                 Text(
                                     text = SupportedLocales.formatMoney(item.lineNet, currency),
@@ -973,7 +985,7 @@ private fun CartPanelContent(
                                         color = MaterialTheme.colorScheme.surface,
                                         modifier = Modifier
                                             .size(32.dp)
-                                            .clickable { onUpdateQty(item.productId, item.quantity - 1.0) }
+                                            .clickable { onUpdateQty(item.lineKey, item.quantity - 1.0) }
                                     ) {
                                         Box(contentAlignment = Alignment.Center) {
                                             Icon(Icons.Default.Remove, contentDescription = "Decrease", modifier = Modifier.size(16.dp))
@@ -990,7 +1002,7 @@ private fun CartPanelContent(
                                         color = MaterialTheme.colorScheme.surface,
                                         modifier = Modifier
                                             .size(32.dp)
-                                            .clickable { onUpdateQty(item.productId, item.quantity + 1.0) }
+                                            .clickable { onUpdateQty(item.lineKey, item.quantity + 1.0) }
                                     ) {
                                         Box(contentAlignment = Alignment.Center) {
                                             Icon(Icons.Default.Add, contentDescription = "Increase", modifier = Modifier.size(16.dp))
@@ -1018,7 +1030,7 @@ private fun CartPanelContent(
                                         )
                                     }
                                     IconButton(
-                                        onClick = { onRemoveItem(item.productId) },
+                                        onClick = { onRemoveItem(item.lineKey) },
                                         modifier = Modifier.size(32.dp)
                                     ) {
                                         Icon(

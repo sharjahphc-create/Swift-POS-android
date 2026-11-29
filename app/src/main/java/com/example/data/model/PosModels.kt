@@ -37,6 +37,40 @@ object ProductUnits {
 }
 
 @Immutable
+data class BatchAllocation(
+    val batchId: String,
+    val quantity: Double,
+    val expiryDateEpochMs: Long? = null,
+    val costPerUnit: Double? = null
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("batchId", batchId)
+        put("quantity", quantity)
+        expiryDateEpochMs?.let { put("expiryDateEpochMs", it) }
+        costPerUnit?.let { put("costPerUnit", it) }
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): BatchAllocation {
+            return BatchAllocation(
+                batchId = obj.optString("batchId", ""),
+                quantity = obj.optDouble("quantity", 0.0),
+                expiryDateEpochMs = if (obj.has("expiryDateEpochMs") && !obj.isNull("expiryDateEpochMs")) {
+                    obj.optLong("expiryDateEpochMs")
+                } else {
+                    null
+                },
+                costPerUnit = if (obj.has("costPerUnit") && !obj.isNull("costPerUnit")) {
+                    obj.optDouble("costPerUnit", 0.0).takeIf { !it.isNaN() }
+                } else {
+                    null
+                }
+            )
+        }
+    }
+}
+
+@Immutable
 data class CartItem(
     val productId: String,
     val name: String,
@@ -47,7 +81,11 @@ data class CartItem(
     val discountType: DiscountType = DiscountType.NONE,
     val discountValue: Double = 0.0,
     val expiryDateEpochMs: Long? = null,
-    val unitCost: Double? = null
+    val unitCost: Double? = null,
+    val lineKey: String = productId,
+    val batchId: String? = null,
+    val batchAllocations: List<BatchAllocation> = emptyList(),
+    val manualDiscountOverride: Boolean = false
 ) {
     val lineGross: Double get() = PosCalculations.round2(unitPrice * quantity)
 
@@ -70,7 +108,8 @@ data class SaleLineItem(
     val unitPrice: Double,
     val discountAmount: Double,
     val refundedQty: Double = 0.0,
-    val unitCost: Double? = null
+    val unitCost: Double? = null,
+    val batchAllocations: List<BatchAllocation> = emptyList()
 ) {
     val lineNet: Double get() = PosCalculations.round2(max(0.0, (unitPrice * quantity) - discountAmount))
     val remainingRefundableQty: Double get() = max(0.0, quantity - refundedQty)
@@ -84,6 +123,11 @@ data class SaleLineItem(
         put("discountAmount", discountAmount)
         put("refundedQty", refundedQty)
         unitCost?.let { put("unitCost", it.coerceAtLeast(0.0)) }
+        if (batchAllocations.isNotEmpty()) {
+            put("batchAllocations", JSONArray().apply {
+                batchAllocations.forEach { put(it.toJson()) }
+            })
+        }
     }
 
     companion object {
@@ -93,6 +137,17 @@ data class SaleLineItem(
             } else {
                 null
             }
+            val parsedAllocs = mutableListOf<BatchAllocation>()
+            val allocArr = obj.optJSONArray("batchAllocations")
+            if (allocArr != null) {
+                for (i in 0 until allocArr.length()) {
+                    val ao = allocArr.optJSONObject(i) ?: continue
+                    val alloc = BatchAllocation.fromJson(ao)
+                    if (alloc.batchId.isNotBlank() && alloc.quantity > 0.0) {
+                        parsedAllocs += alloc
+                    }
+                }
+            }
             return SaleLineItem(
                 productId = obj.optString("productId", ""),
                 name = obj.optString("name", ""),
@@ -101,7 +156,8 @@ data class SaleLineItem(
                 unitPrice = obj.optDouble("unitPrice", 0.0),
                 discountAmount = obj.optDouble("discountAmount", 0.0),
                 refundedQty = obj.optDouble("refundedQty", 0.0),
-                unitCost = parsedCost
+                unitCost = parsedCost,
+                batchAllocations = parsedAllocs
             )
         }
 
@@ -185,7 +241,8 @@ data class ExpiryAlertItem(
     val isExpired: Boolean,
     val currentPrice: Double = 0.0,
     val suggestedDiscountPercent: Double? = null,
-    val suggestedMarkdownPrice: Double? = null
+    val suggestedMarkdownPrice: Double? = null,
+    val batchId: String? = null
 )
 
 @Immutable
@@ -254,14 +311,22 @@ data class RecentCreditCustomer(
 
 enum class ShiftStatus { OPEN, CLOSED }
 
+enum class CashMovementType { CASH_IN, CASH_OUT }
+
 enum class AuditActionType {
     VOID,
     REFUND,
     DISCOUNT,
     PRICE_EDIT,
     STOCK_ADJUST,
+    PRODUCT_DELETE,
+    EXPIRED_WRITE_OFF,
+    APPROVAL_GRANTED,
+    APPROVAL_DENIED,
     SHIFT_OPEN,
-    SHIFT_CLOSE
+    SHIFT_CLOSE,
+    CASH_IN,
+    CASH_OUT
 }
 
 @Immutable
@@ -287,6 +352,9 @@ data class ZReportSummary(
     val utangCashCollected: Double,
     val utangCardCollected: Double,
     val cashRefunds: Double,
+    val cashInTotal: Double = 0.0,
+    val cashOutTotal: Double = 0.0,
+    val cashMovements: List<com.example.data.local.CashMovementEntity> = emptyList(),
     val openingCash: Double,
     val expectedCash: Double,
     val countedCash: Double?,
@@ -361,15 +429,37 @@ object PosCalculations {
         return days <= 30
     }
 
+    fun refundLineKey(productId: String, index: Int): String = "$productId#$index"
+
+    fun resolveRefundQtyPerLine(
+        saleItems: List<SaleLineItem>,
+        refundQuantities: Map<String, Double>
+    ): List<Double> {
+        val remainingByProductId = refundQuantities.toMutableMap()
+        return saleItems.mapIndexed { index, item ->
+            val indexedKey = refundLineKey(item.productId, index)
+            if (refundQuantities.containsKey(indexedKey)) {
+                (refundQuantities[indexedKey] ?: 0.0).coerceIn(0.0, item.remainingRefundableQty)
+            } else {
+                val pool = remainingByProductId[item.productId] ?: 0.0
+                val take = pool.coerceIn(0.0, item.remainingRefundableQty)
+                if (take > 0.0) {
+                    remainingByProductId[item.productId] = (pool - take).coerceAtLeast(0.0)
+                }
+                take
+            }
+        }
+    }
+
     fun calculateRefundAmount(
         saleItems: List<SaleLineItem>,
         refundQuantities: Map<String, Double>,
         vatRate: Double
     ): Double {
         var netRefund = 0.0
-        for (item in saleItems) {
-            val reqQty = (refundQuantities[item.productId] ?: 0.0)
-                .coerceIn(0.0, item.remainingRefundableQty)
+        val resolvedQtys = resolveRefundQtyPerLine(saleItems, refundQuantities)
+        saleItems.forEachIndexed { index, item ->
+            val reqQty = resolvedQtys[index]
             if (reqQty > 0.0 && item.quantity > 0.0) {
                 val effectiveUnitNet = item.lineNet / item.quantity
                 netRefund += effectiveUnitNet * reqQty
@@ -787,6 +877,7 @@ object PosCalculations {
         sales: List<com.example.data.local.SaleEntity>,
         creditPayments: List<com.example.data.local.CreditPaymentEntity>,
         auditLogs: List<com.example.data.local.AuditLogEntity>,
+        cashMovements: List<com.example.data.local.CashMovementEntity> = emptyList(),
         nowMs: Long = System.currentTimeMillis()
     ): ZReportSummary {
         val startMs = shift.openedAtMs
@@ -795,6 +886,9 @@ object PosCalculations {
         val shiftSales = sales.filter { it.timestampMs in startMs..endMs }
         val shiftPayments = creditPayments.filter { it.timestampMs in startMs..endMs }
         val shiftAudits = auditLogs.filter { it.timestampMs in startMs..endMs }
+        val shiftMovements = cashMovements
+            .filter { it.shiftId == shift.id }
+            .sortedBy { it.timestampMs }
 
         // Group all credit payments by saleId so we can separate initial checkout cash/card from later Utang collections
         val allCashCreditPaysBySale = creditPayments
@@ -846,8 +940,20 @@ object PosCalculations {
         val roundedCreditIssued = round2(creditSalesIssued)
         val roundedCashRefunds = round2(cashRefunds)
 
+        val cashInTotal = round2(
+            shiftMovements
+                .filter { it.type == CashMovementType.CASH_IN.name }
+                .sumOf { it.amount.coerceAtLeast(0.0) }
+        )
+        val cashOutTotal = round2(
+            shiftMovements
+                .filter { it.type == CashMovementType.CASH_OUT.name }
+                .sumOf { it.amount.coerceAtLeast(0.0) }
+        )
+
         val computedExpected = round2(
-            (shift.openingCash + roundedCashSales + utangCashCollected - roundedCashRefunds).coerceAtLeast(0.0)
+            (shift.openingCash + roundedCashSales + utangCashCollected + cashInTotal - cashOutTotal - roundedCashRefunds)
+                .coerceAtLeast(0.0)
         )
         val finalExpected = if (shift.status == ShiftStatus.CLOSED.name && shift.expectedCash != null) {
             round2(shift.expectedCash)
@@ -886,6 +992,9 @@ object PosCalculations {
             utangCashCollected = utangCashCollected,
             utangCardCollected = utangCardCollected,
             cashRefunds = roundedCashRefunds,
+            cashInTotal = cashInTotal,
+            cashOutTotal = cashOutTotal,
+            cashMovements = shiftMovements,
             openingCash = round2(shift.openingCash),
             expectedCash = finalExpected,
             countedCash = counted,

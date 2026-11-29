@@ -10,20 +10,28 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.AuditLogEntity
+import com.example.data.local.BatchEntity
+import com.example.data.local.CashMovementEntity
 import com.example.data.local.CreditCustomerEntity
 import com.example.data.local.CreditPaymentEntity
+import com.example.data.local.ExpenseEntity
 import com.example.data.local.HeldOrderEntity
 import com.example.data.local.LoyaltyMemberEntity
 import com.example.data.local.ProductEntity
+import com.example.data.local.PurchaseEntity
 import com.example.data.local.SaleEntity
 import com.example.data.local.ShiftEntity
 import com.example.data.local.StaffEntity
 import com.example.data.local.StockLogEntity
 import com.example.data.local.StoreSettingsEntity
+import com.example.data.local.SupplierEntity
+import com.example.data.local.SupplierPaymentEntity
 import com.example.data.local.SwiftPosDatabase
 import com.example.data.model.AuditActionType
+import com.example.data.model.BatchAllocation
 import com.example.data.model.CartItem
 import com.example.data.model.CartTotals
+import com.example.data.model.CashMovementType
 import com.example.data.model.CreditCustomerSummary
 import com.example.data.model.CreditLimitCheckResult
 import com.example.data.model.CreditStatus
@@ -70,7 +78,19 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
+import com.example.util.BatchManager
 import com.example.util.DailyDigestScheduler
+import com.example.util.LoginLockoutManager
+import com.example.util.LoginLockoutState
+import com.example.util.ManagerApprovalAction
+import com.example.util.ManagerApprovalAttemptResult
+import com.example.util.ManagerApprovalPolicy
+import com.example.util.PendingManagerApproval
+import com.example.util.PinSecurity
+import com.example.util.PurchaseEngine
+import com.example.util.PurchaseLineItem
+import com.example.util.SupplierPayableSummary
+import kotlin.math.abs
 
 sealed interface PosUiEvent {
     data class ShowMessage(val message: String, val isWarning: Boolean = false) : PosUiEvent
@@ -78,16 +98,35 @@ sealed interface PosUiEvent {
     data class OpenReceipt(val sale: SaleEntity) : PosUiEvent
 }
 
+sealed interface LoginAttemptResult {
+    data object Success : LoginAttemptResult
+    data class MustChangeDefaultPin(val staff: StaffEntity) : LoginAttemptResult
+    data class InvalidPin(val lockoutState: LoginLockoutState) : LoginAttemptResult
+    data class LockedOut(val remainingSeconds: Long) : LoginAttemptResult
+}
+
 class SwiftPosViewModel(
     private val repository: PosRepository,
     private val driveSync: GoogleDriveSyncRepository?,
-    appContext: Context? = null
+    appContext: Context? = null,
+    private val lockoutManager: LoginLockoutManager? = appContext?.let { LoginLockoutManager(it) }
 ) : ViewModel() {
 
     private val appCtx: Context? = appContext?.applicationContext
 
     private val _currentStaff = MutableStateFlow<StaffEntity?>(null)
     val currentStaff: StateFlow<StaffEntity?> = _currentStaff.asStateFlow()
+
+    private val _pendingPinChangeStaff = MutableStateFlow<StaffEntity?>(null)
+    val pendingPinChangeStaff: StateFlow<StaffEntity?> = _pendingPinChangeStaff.asStateFlow()
+
+    private val _loginLockoutState = MutableStateFlow(lockoutManager?.currentState() ?: LoginLockoutState())
+    val loginLockoutState: StateFlow<LoginLockoutState> = _loginLockoutState.asStateFlow()
+
+    private val _pendingManagerApproval = MutableStateFlow<PendingManagerApproval?>(null)
+    val pendingManagerApproval: StateFlow<PendingManagerApproval?> = _pendingManagerApproval.asStateFlow()
+    private var pendingApprovalActionBlock: ((StaffEntity?) -> Unit)? = null
+    private var lastApprovedDiscountApproverName: String? = null
 
     private val _driveSession = MutableStateFlow(DriveSession())
     val driveSession: StateFlow<DriveSession> = _driveSession.asStateFlow()
@@ -108,7 +147,10 @@ class SwiftPosViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val products: StateFlow<List<ProductEntity>> = repository.products
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val batches: StateFlow<List<BatchEntity>> = repository.batches
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val stockLogs: StateFlow<List<StockLogEntity>> = repository.stockLogs
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -120,7 +162,7 @@ class SwiftPosViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val settings: StateFlow<StoreSettingsEntity> = repository.settings
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), StoreSettingsEntity())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, StoreSettingsEntity())
 
     val syncQueue = repository.syncQueue
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -138,11 +180,34 @@ class SwiftPosViewModel(
         .map { list -> list.firstOrNull { it.status == ShiftStatus.OPEN.name } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
+    val cashMovements: StateFlow<List<CashMovementEntity>> = repository.cashMovements
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
     val auditLogs: StateFlow<List<AuditLogEntity>> = repository.auditLogs
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val loyaltyMembers: StateFlow<List<LoyaltyMemberEntity>> = repository.loyaltyMembers
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val expenses: StateFlow<List<ExpenseEntity>> = repository.expenses
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val suppliers: StateFlow<List<SupplierEntity>> = repository.suppliers
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val purchases: StateFlow<List<PurchaseEntity>> = repository.purchases
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val supplierPayments: StateFlow<List<SupplierPaymentEntity>> = repository.supplierPayments
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val supplierPayableSummaries: StateFlow<List<SupplierPayableSummary>> = combine(
+        suppliers,
+        purchases,
+        supplierPayments
+    ) { supList, purList, payList ->
+        PurchaseEngine.buildSupplierPayableSummaries(supList, purList, payList)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val customerLedgerAccounts: StateFlow<List<CustomerLedgerAccount>> = combine(
         sales,
@@ -175,28 +240,56 @@ class SwiftPosViewModel(
         PosCalculations.calculateCartTotals(emptyList(), DiscountType.NONE, 0.0, 5.0)
     )
 
-    // Derived alerts (including suggested expiry markdown prices when rules match)
-    val expiryAlerts: StateFlow<List<ExpiryAlertItem>> = products.combine(settings) { list, st ->
+    // Derived alerts per batch (including suggested expiry markdown prices when rules match)
+    val expiryAlerts: StateFlow<List<ExpiryAlertItem>> = combine(products, batches, settings) { list, allBatches, st ->
         val now = System.currentTimeMillis()
         val maxWindowDays = ExpiryMarkdownEngine.maxConfiguredAlertDays(st)
-        list.mapNotNull { p ->
-            val exp = p.expiryDateEpochMs ?: return@mapNotNull null
-            val days = PosCalculations.daysUntilExpiry(exp, now)
-            if (days > maxWindowDays) return@mapNotNull null
-            val suggestion = ExpiryMarkdownEngine.suggestMarkdown(p, st, now)
-            ExpiryAlertItem(
-                productId = p.id,
-                productName = p.name,
-                unit = p.unit,
-                stock = p.stock,
-                expiryDateEpochMs = exp,
-                daysRemaining = days,
-                isExpired = exp < now,
-                currentPrice = p.price,
-                suggestedDiscountPercent = suggestion?.suggestedDiscountPercent,
-                suggestedMarkdownPrice = suggestion?.markdownPrice
-            )
-        }.sortedBy { it.expiryDateEpochMs }
+        val batchesByProduct = allBatches.groupBy { it.productId }
+        val alerts = mutableListOf<ExpiryAlertItem>()
+        for (p in list) {
+            val activeBatches = BatchManager.activeBatchesFefo(batchesByProduct[p.id].orEmpty())
+            if (activeBatches.isNotEmpty()) {
+                for (b in activeBatches) {
+                    val exp = b.expiryDateEpochMs ?: continue
+                    val days = PosCalculations.daysUntilExpiry(exp, now)
+                    if (days > maxWindowDays) continue
+                    val suggestion = ExpiryMarkdownEngine.suggestMarkdownForBatch(p, b, st, now)
+                    alerts += ExpiryAlertItem(
+                        productId = p.id,
+                        productName = p.name,
+                        unit = p.unit,
+                        stock = b.quantity,
+                        expiryDateEpochMs = exp,
+                        daysRemaining = days,
+                        isExpired = exp < now,
+                        currentPrice = p.price,
+                        suggestedDiscountPercent = suggestion?.suggestedDiscountPercent,
+                        suggestedMarkdownPrice = suggestion?.markdownPrice,
+                        batchId = b.id
+                    )
+                }
+            } else {
+                val exp = p.expiryDateEpochMs ?: continue
+                if (p.stock <= BatchManager.EPSILON) continue
+                val days = PosCalculations.daysUntilExpiry(exp, now)
+                if (days > maxWindowDays) continue
+                val suggestion = ExpiryMarkdownEngine.suggestMarkdown(p, st, now)
+                alerts += ExpiryAlertItem(
+                    productId = p.id,
+                    productName = p.name,
+                    unit = p.unit,
+                    stock = p.stock,
+                    expiryDateEpochMs = exp,
+                    daysRemaining = days,
+                    isExpired = exp < now,
+                    currentPrice = p.price,
+                    suggestedDiscountPercent = suggestion?.suggestedDiscountPercent,
+                    suggestedMarkdownPrice = suggestion?.markdownPrice,
+                    batchId = null
+                )
+            }
+        }
+        alerts.sortedBy { it.expiryDateEpochMs }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val recentCreditCustomers: StateFlow<List<RecentCreditCustomer>> = sales.combine(settings) { allSales, _ ->
@@ -250,6 +343,7 @@ class SwiftPosViewModel(
     init {
         viewModelScope.launch {
             repository.initializeDefaults()
+            repository.ensureRecurringMonthlyExpenses()
         }
         appCtx?.let { ctx ->
             viewModelScope.launch {
@@ -422,20 +516,182 @@ class SwiftPosViewModel(
 
     // --- PIN AUTHENTICATION & STAFF REGISTRATION ---
 
-    fun loginWithPin(pin: String, onResult: (Boolean) -> Unit) {
+    fun refreshLoginLockout() {
+        val state = lockoutManager?.currentState() ?: LoginLockoutState()
+        _loginLockoutState.value = state
+    }
+
+    fun loginWithStaffPin(staffId: String, pin: String, onResult: (LoginAttemptResult) -> Unit) {
         viewModelScope.launch {
-            val staff = repository.authenticatePin(pin)
+            val currentLockout = lockoutManager?.currentState() ?: LoginLockoutState()
+            _loginLockoutState.value = currentLockout
+            if (currentLockout.isLocked) {
+                onResult(LoginAttemptResult.LockedOut(currentLockout.remainingSeconds))
+                return@launch
+            }
+
+            val staff = repository.authenticateStaff(staffId, pin)
             if (staff != null) {
-                _currentStaff.value = staff
-                onResult(true)
+                val cleared = lockoutManager?.recordSuccess() ?: LoginLockoutState()
+                _loginLockoutState.value = cleared
+                if (staff.mustChangePin || PinSecurity.isDefaultPin(pin)) {
+                    _pendingPinChangeStaff.value = staff
+                    onResult(LoginAttemptResult.MustChangeDefaultPin(staff))
+                } else {
+                    _pendingPinChangeStaff.value = null
+                    _currentStaff.value = staff
+                    onResult(LoginAttemptResult.Success)
+                }
             } else {
-                onResult(false)
+                val nextLockout = lockoutManager?.recordFailedAttempt() ?: LoginLockoutState()
+                _loginLockoutState.value = nextLockout
+                if (nextLockout.isLocked) {
+                    onResult(LoginAttemptResult.LockedOut(nextLockout.remainingSeconds))
+                } else {
+                    onResult(LoginAttemptResult.InvalidPin(nextLockout))
+                }
             }
         }
     }
 
+    fun completeForcedPinChange(
+        staffId: String,
+        newPin: String,
+        confirmPin: String,
+        onComplete: (Result<Unit>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val res = repository.updateStaffPin(staffId, newPin, confirmPin)
+            res.onSuccess { updatedStaff ->
+                _pendingPinChangeStaff.value = null
+                _currentStaff.value = updatedStaff
+                triggerImmediateDriveSync("Default PIN updated for ${updatedStaff.name}")
+                onComplete(Result.success(Unit))
+            }.onFailure { err ->
+                onComplete(Result.failure(err))
+            }
+        }
+    }
+
+    fun cancelForcedPinChange() {
+        _pendingPinChangeStaff.value = null
+    }
+
     fun lockRegister() {
+        _pendingPinChangeStaff.value = null
+        cancelManagerApproval()
         _currentStaff.value = null
+        refreshLoginLockout()
+    }
+
+    // --- MANAGER APPROVAL WORKFLOW ---
+
+    private fun runWithManagerApproval(
+        action: ManagerApprovalAction,
+        entityId: String,
+        summary: String,
+        details: String,
+        amountDelta: Double? = null,
+        discountPercent: Double = 0.0,
+        cashOutAmount: Double = 0.0,
+        settingsOverride: StoreSettingsEntity? = null,
+        onApproved: (StaffEntity?) -> Unit
+    ) {
+        val currentUser = _currentStaff.value
+        val activeSettings = settingsOverride ?: settings.value
+        val requires = ManagerApprovalPolicy.requiresApproval(
+            action = action,
+            staffRole = currentUser?.staffRole,
+            settings = activeSettings,
+            discountPercent = discountPercent,
+            cashOutAmount = cashOutAmount
+        )
+        if (!requires) {
+            onApproved(null)
+            return
+        }
+        refreshLoginLockout()
+        pendingApprovalActionBlock = onApproved
+        _pendingManagerApproval.value = PendingManagerApproval(
+            action = action,
+            entityId = entityId,
+            summary = summary,
+            details = details,
+            amountDelta = amountDelta,
+            requesterName = currentUser?.name ?: "Cashier"
+        )
+    }
+
+    fun submitManagerApprovalPin(
+        pin: String,
+        preferredAdminId: String? = null,
+        onResult: (ManagerApprovalAttemptResult) -> Unit
+    ) {
+        val pending = _pendingManagerApproval.value ?: return
+        viewModelScope.launch {
+            val currentLockout = lockoutManager?.currentState() ?: LoginLockoutState()
+            _loginLockoutState.value = currentLockout
+            if (currentLockout.isLocked) {
+                repository.logAuditEvent(
+                    actionType = AuditActionType.APPROVAL_DENIED,
+                    entityId = pending.entityId,
+                    summary = "Approval Locked: ${pending.summary}",
+                    details = "${pending.action.name} • Locked out (${currentLockout.remainingSeconds}s remaining)",
+                    amountDelta = pending.amountDelta,
+                    cashierName = pending.requesterName,
+                    approverName = null
+                )
+                onResult(ManagerApprovalAttemptResult.LockedOut(currentLockout.remainingSeconds))
+                return@launch
+            }
+
+            val approver = repository.authenticateAdminForApproval(pin, preferredAdminId)
+            if (_pendingManagerApproval.value != pending) {
+                return@launch
+            }
+            if (approver != null) {
+                val cleared = lockoutManager?.recordSuccess() ?: LoginLockoutState()
+                _loginLockoutState.value = cleared
+                repository.logAuditEvent(
+                    actionType = AuditActionType.APPROVAL_GRANTED,
+                    entityId = pending.entityId,
+                    summary = "Approved: ${pending.summary}",
+                    details = "${pending.action.name} • ${pending.details}",
+                    amountDelta = pending.amountDelta,
+                    cashierName = pending.requesterName,
+                    approverName = approver.name
+                )
+                val block = pendingApprovalActionBlock
+                _pendingManagerApproval.value = null
+                pendingApprovalActionBlock = null
+                block?.invoke(approver)
+                triggerImmediateDriveSync("Manager approval granted")
+                onResult(ManagerApprovalAttemptResult.Approved(approver))
+            } else {
+                val nextLockout = lockoutManager?.recordFailedAttempt() ?: LoginLockoutState()
+                _loginLockoutState.value = nextLockout
+                repository.logAuditEvent(
+                    actionType = AuditActionType.APPROVAL_DENIED,
+                    entityId = pending.entityId,
+                    summary = "Approval Denied: ${pending.summary}",
+                    details = "${pending.action.name} • Invalid admin PIN (attempt ${nextLockout.failedAttempts})",
+                    amountDelta = pending.amountDelta,
+                    cashierName = pending.requesterName,
+                    approverName = null
+                )
+                triggerImmediateDriveSync("Manager approval denied")
+                if (nextLockout.isLocked) {
+                    onResult(ManagerApprovalAttemptResult.LockedOut(nextLockout.remainingSeconds))
+                } else {
+                    onResult(ManagerApprovalAttemptResult.Denied(nextLockout))
+                }
+            }
+        }
+    }
+
+    fun cancelManagerApproval() {
+        _pendingManagerApproval.value = null
+        pendingApprovalActionBlock = null
     }
 
     fun addStaff(name: String, role: StaffRole, pin: String, confirmPin: String, onComplete: (Result<StaffEntity>) -> Unit) {
@@ -455,13 +711,15 @@ class SwiftPosViewModel(
     fun updateStaffPin(staffId: String, newPin: String, confirmPin: String, onComplete: (Result<Unit>) -> Unit) {
         viewModelScope.launch {
             val res = repository.updateStaffPin(staffId, newPin, confirmPin)
-            if (res.isSuccess) {
+            res.onSuccess { updated ->
                 if (_currentStaff.value?.id == staffId) {
-                    _currentStaff.value = _currentStaff.value?.copy(pin = newPin.trim())
+                    _currentStaff.value = updated
                 }
                 triggerImmediateDriveSync("Staff PIN updated")
+                onComplete(Result.success(Unit))
+            }.onFailure { err ->
+                onComplete(Result.failure(err))
             }
-            onComplete(res)
         }
     }
 
@@ -480,51 +738,43 @@ class SwiftPosViewModel(
     fun addProductToCart(product: ProductEntity, forceExpiryDiscountPercent: Double? = null) {
         val now = System.currentTimeMillis()
         val st = settings.value
-        val suggestion = ExpiryMarkdownEngine.suggestMarkdown(product, st, now)
-        val autoPercent = when {
-            forceExpiryDiscountPercent != null && forceExpiryDiscountPercent > 0.0 -> forceExpiryDiscountPercent
-            st.expiryMarkdownEnabled && st.expiryAutoCartDiscount && suggestion != null -> suggestion.suggestedDiscountPercent
-            else -> null
-        }
+        val prodBatches = batches.value.filter { it.productId == product.id }
+        val current = _cartItems.value
+        val existingTotalQty = current.filter { it.productId == product.id }.sumOf { it.quantity }
+        val newTotalQty = BatchManager.roundQty(existingTotalQty + 1.0)
 
-        if (PosCalculations.isExpired(product.expiryDateEpochMs, now)) {
-            emitMessage("WARNING: ${product.name} is EXPIRED!", isWarning = true)
-        } else if (autoPercent != null && product.expiryDateEpochMs != null) {
-            val days = PosCalculations.daysUntilExpiry(product.expiryDateEpochMs, now)
-            val pctStr = com.example.util.SmsHelper.formatQuantity(autoPercent)
+        val rebuiltLines = BatchManager.buildCartLinesForProduct(
+            product = product,
+            productBatches = prodBatches,
+            totalQty = newTotalQty,
+            settings = st,
+            nowMs = now,
+            forceExpiryDiscountPercent = forceExpiryDiscountPercent?.takeIf { it > 0.0 }
+        )
+
+        val firstLine = rebuiltLines.firstOrNull()
+        val earliestExpiry = firstLine?.expiryDateEpochMs ?: product.expiryDateEpochMs
+        if (rebuiltLines.size > 1) {
+            emitMessage("${product.name}: split into ${rebuiltLines.size} price lines by batch expiry")
+        } else if (PosCalculations.isExpired(earliestExpiry, now)) {
+            emitMessage("WARNING: ${product.name} has an EXPIRED batch!", isWarning = true)
+        } else if (firstLine != null && firstLine.discountType == DiscountType.PERCENT && firstLine.discountValue > 0.0 && earliestExpiry != null) {
+            val days = PosCalculations.daysUntilExpiry(earliestExpiry, now)
+            val pctStr = com.example.util.SmsHelper.formatQuantity(firstLine.discountValue)
             emitMessage("Expiry auto-markdown: ${product.name} -$pctStr% (expires in ${days}d)")
-        } else if (PosCalculations.isExpiringWithin30Days(product.expiryDateEpochMs, now)) {
-            val days = PosCalculations.daysUntilExpiry(product.expiryDateEpochMs!!, now)
+        } else if (PosCalculations.isExpiringWithin30Days(earliestExpiry, now) && earliestExpiry != null) {
+            val days = PosCalculations.daysUntilExpiry(earliestExpiry, now)
             emitMessage("Notice: ${product.name} expires in $days day(s)", isWarning = true)
         }
 
-        val current = _cartItems.value.toMutableList()
-        val idx = current.indexOfFirst { it.productId == product.id }
-        if (idx >= 0) {
-            val item = current[idx]
-            val shouldApplyAuto = autoPercent != null && item.discountType == DiscountType.NONE
-            current[idx] = item.copy(
-                quantity = item.quantity + 1.0,
-                discountType = if (shouldApplyAuto) DiscountType.PERCENT else item.discountType,
-                discountValue = if (shouldApplyAuto) autoPercent else item.discountValue
-            )
+        val firstIdx = current.indexOfFirst { it.productId == product.id }
+        val withoutProduct = current.filterNot { it.productId == product.id }.toMutableList()
+        if (firstIdx >= 0) {
+            withoutProduct.addAll(firstIdx.coerceAtMost(withoutProduct.size), rebuiltLines)
         } else {
-            current.add(
-                CartItem(
-                    productId = product.id,
-                    name = product.name,
-                    sku = product.sku,
-                    unit = product.unit,
-                    unitPrice = product.price,
-                    quantity = 1.0,
-                    discountType = if (autoPercent != null) DiscountType.PERCENT else DiscountType.NONE,
-                    discountValue = autoPercent ?: 0.0,
-                    expiryDateEpochMs = product.expiryDateEpochMs,
-                    unitCost = product.cost.takeIf { it > 0.0 }
-                )
-            )
+            withoutProduct.addAll(rebuiltLines)
         }
-        _cartItems.value = current
+        _cartItems.value = withoutProduct
     }
 
     fun handleBarcodeScanned(code: String, onNotFound: (String) -> Unit) {
@@ -553,50 +803,172 @@ class SwiftPosViewModel(
         }
     }
 
-    fun updateCartItemQuantity(productId: String, newQty: Double) {
-        if (newQty <= 0.0) {
-            removeCartItem(productId)
+    fun updateCartItemQuantity(lineKeyOrProductId: String, newQty: Double) {
+        val current = _cartItems.value
+        val target = current.firstOrNull { it.lineKey == lineKeyOrProductId }
+            ?: current.firstOrNull { it.productId == lineKeyOrProductId }
+            ?: return
+
+        if (target.manualDiscountOverride) {
+            if (newQty <= 0.0) {
+                removeCartItem(target.lineKey)
+                return
+            }
+            _cartItems.value = current.map {
+                if (it.lineKey == target.lineKey) it.copy(quantity = BatchManager.roundQty(newQty)) else it
+            }
             return
         }
-        _cartItems.value = _cartItems.value.map {
-            if (it.productId == productId) it.copy(quantity = newQty) else it
+
+        val delta = newQty - target.quantity
+        val prodLines = current.filter { it.productId == target.productId }
+        val newTotalQty = BatchManager.roundQty((prodLines.sumOf { it.quantity } + delta).coerceAtLeast(0.0))
+        if (newTotalQty <= BatchManager.EPSILON) {
+            _cartItems.value = current.filterNot { it.productId == target.productId }
+            return
+        }
+
+        val product = products.value.firstOrNull { it.id == target.productId }
+        if (product == null) {
+            if (newQty <= 0.0) {
+                removeCartItem(target.lineKey)
+            } else {
+                _cartItems.value = current.map {
+                    if (it.lineKey == target.lineKey) it.copy(quantity = BatchManager.roundQty(newQty)) else it
+                }
+            }
+            return
+        }
+
+        val prodBatches = batches.value.filter { it.productId == product.id }
+        val rebuilt = BatchManager.buildCartLinesForProduct(
+            product = product,
+            productBatches = prodBatches,
+            totalQty = newTotalQty,
+            settings = settings.value,
+            nowMs = System.currentTimeMillis()
+        )
+        val firstIdx = current.indexOfFirst { it.productId == target.productId }
+        val withoutProduct = current.filterNot { it.productId == target.productId }.toMutableList()
+        if (firstIdx >= 0) {
+            withoutProduct.addAll(firstIdx.coerceAtMost(withoutProduct.size), rebuilt)
+        } else {
+            withoutProduct.addAll(rebuilt)
+        }
+        _cartItems.value = withoutProduct
+    }
+
+    fun updateCartItemDiscount(lineKeyOrProductId: String, type: DiscountType, value: Double) {
+        val current = _cartItems.value
+        val matchByKey = current.any { it.lineKey == lineKeyOrProductId }
+        val target = current.firstOrNull {
+            if (matchByKey) it.lineKey == lineKeyOrProductId else it.productId == lineKeyOrProductId
+        } ?: return
+        val cleanVal = value.coerceAtLeast(0.0)
+        val effectivePct = ManagerApprovalPolicy.effectiveDiscountPercent(type, cleanVal, target.lineGross)
+        val projectedDiscount = target.copy(discountType = type, discountValue = cleanVal).lineDiscountAmount
+        runWithManagerApproval(
+            action = ManagerApprovalAction.DISCOUNT,
+            entityId = target.productId,
+            summary = "Item Discount: ${target.name} (${String.format(Locale.US, "%.1f", effectivePct)}%)",
+            details = "${type.name} ${String.format(Locale.US, "%.2f", cleanVal)} on ${target.name}",
+            amountDelta = -projectedDiscount,
+            discountPercent = effectivePct
+        ) { approver ->
+            if (approver != null) {
+                lastApprovedDiscountApproverName = approver.name
+            }
+            val latest = _cartItems.value
+            val latestMatchByKey = latest.any { it.lineKey == lineKeyOrProductId }
+            _cartItems.value = latest.map {
+                val matches = if (latestMatchByKey) it.lineKey == lineKeyOrProductId else it.productId == lineKeyOrProductId
+                if (matches) {
+                    it.copy(
+                        discountType = type,
+                        discountValue = cleanVal,
+                        manualDiscountOverride = true
+                    )
+                } else {
+                    it
+                }
+            }
         }
     }
 
-    fun updateCartItemDiscount(productId: String, type: DiscountType, value: Double) {
-        _cartItems.value = _cartItems.value.map {
-            if (it.productId == productId) it.copy(discountType = type, discountValue = value.coerceAtLeast(0.0))
-            else it
+    fun removeCartItem(lineKeyOrProductId: String) {
+        val current = _cartItems.value
+        val matchByKey = current.any { it.lineKey == lineKeyOrProductId }
+        _cartItems.value = if (matchByKey) {
+            current.filterNot { it.lineKey == lineKeyOrProductId }
+        } else {
+            current.filterNot { it.productId == lineKeyOrProductId }
         }
-    }
-
-    fun removeCartItem(productId: String) {
-        _cartItems.value = _cartItems.value.filterNot { it.productId == productId }
     }
 
     fun setOrderDiscount(type: DiscountType, value: Double) {
-        _orderDiscountType.value = type
-        _orderDiscountValue.value = value.coerceAtLeast(0.0)
+        val cleanVal = value.coerceAtLeast(0.0)
+        val baseAmount = PosCalculations.round2(_cartItems.value.sumOf { it.lineNet })
+        val effectivePct = ManagerApprovalPolicy.effectiveDiscountPercent(type, cleanVal, baseAmount)
+        val projectedDiscount = when (type) {
+            DiscountType.NONE -> 0.0
+            DiscountType.PERCENT -> PosCalculations.round2(baseAmount * (cleanVal.coerceIn(0.0, 100.0) / 100.0))
+            DiscountType.FIXED -> PosCalculations.round2(cleanVal.coerceAtMost(baseAmount))
+        }
+        runWithManagerApproval(
+            action = ManagerApprovalAction.DISCOUNT,
+            entityId = "order_discount",
+            summary = "Order Discount (${String.format(Locale.US, "%.1f", effectivePct)}%)",
+            details = "${type.name} ${String.format(Locale.US, "%.2f", cleanVal)} on subtotal ${String.format(Locale.US, "%.2f", baseAmount)}",
+            amountDelta = -projectedDiscount,
+            discountPercent = effectivePct
+        ) { approver ->
+            if (approver != null) {
+                lastApprovedDiscountApproverName = approver.name
+            }
+            _orderDiscountType.value = type
+            _orderDiscountValue.value = cleanVal
+        }
     }
 
     fun clearCart(recordVoidAudit: Boolean = true) {
         val currentItems = _cartItems.value
-        val totalsSnapshot = cartTotals.value
-        _cartItems.value = emptyList()
-        _orderDiscountType.value = DiscountType.NONE
-        _orderDiscountValue.value = 0.0
-        if (recordVoidAudit && currentItems.isNotEmpty()) {
-            val staffName = _currentStaff.value?.name ?: "Admin"
-            val itemNames = currentItems.take(4).joinToString(", ") { "${it.name} x${com.example.util.SmsHelper.formatQuantity(it.quantity)}" }
-            val extra = if (currentItems.size > 4) " +${currentItems.size - 4} more" else ""
+        if (!recordVoidAudit || currentItems.isEmpty()) {
+            _cartItems.value = emptyList()
+            _orderDiscountType.value = DiscountType.NONE
+            _orderDiscountValue.value = 0.0
+            lastApprovedDiscountApproverName = null
+            return
+        }
+        val totalsSnapshot = PosCalculations.calculateCartTotals(
+            items = currentItems,
+            orderDiscountType = _orderDiscountType.value,
+            orderDiscountValue = _orderDiscountValue.value,
+            vatPercent = settings.value.vatPercent
+        )
+        val staffName = _currentStaff.value?.name ?: "Admin"
+        val itemNames = currentItems.take(4).joinToString(", ") { "${it.name} x${com.example.util.SmsHelper.formatQuantity(it.quantity)}" }
+        val extra = if (currentItems.size > 4) " +${currentItems.size - 4} more" else ""
+        val voidEntityId = "cart_${System.currentTimeMillis()}"
+        runWithManagerApproval(
+            action = ManagerApprovalAction.VOID,
+            entityId = voidEntityId,
+            summary = "Cart Voided (${currentItems.size} items)",
+            details = "$itemNames$extra",
+            amountDelta = -totalsSnapshot.grandTotal
+        ) { approver ->
+            _cartItems.value = emptyList()
+            _orderDiscountType.value = DiscountType.NONE
+            _orderDiscountValue.value = 0.0
+            lastApprovedDiscountApproverName = null
             viewModelScope.launch {
                 repository.logAuditEvent(
                     actionType = AuditActionType.VOID,
-                    entityId = "cart_${System.currentTimeMillis()}",
+                    entityId = voidEntityId,
                     summary = "Cart Voided (${currentItems.size} items)",
                     details = "$itemNames$extra",
                     amountDelta = -totalsSnapshot.grandTotal,
-                    cashierName = staffName
+                    cashierName = staffName,
+                    approverName = approver?.name
                 )
                 triggerImmediateDriveSync("Cart voided")
             }
@@ -623,6 +995,14 @@ class SwiftPosViewModel(
                         put("discountValue", item.discountValue)
                         item.expiryDateEpochMs?.let { put("expiryDateEpochMs", it) }
                         item.unitCost?.let { put("unitCost", it) }
+                        put("lineKey", item.lineKey)
+                        item.batchId?.let { put("batchId", it) }
+                        put("manualDiscountOverride", item.manualDiscountOverride)
+                        if (item.batchAllocations.isNotEmpty()) {
+                            put("batchAllocations", JSONArray().apply {
+                                item.batchAllocations.forEach { put(it.toJson()) }
+                            })
+                        }
                     }
                 )
             }
@@ -651,18 +1031,35 @@ class SwiftPosViewModel(
                     } else {
                         null
                     }
+                    val allocs = mutableListOf<BatchAllocation>()
+                    val allocArr = o.optJSONArray("batchAllocations")
+                    if (allocArr != null) {
+                        for (j in 0 until allocArr.length()) {
+                            val ao = allocArr.optJSONObject(j) ?: continue
+                            val a = BatchAllocation.fromJson(ao)
+                            if (a.batchId.isNotBlank() && a.quantity > 0.0) allocs += a
+                        }
+                    }
+                    val prodId = o.optString("productId")
+                    val discType = DiscountType.entries.firstOrNull { it.name == o.optString("discountType") }
+                        ?: DiscountType.NONE
+                    val discVal = o.optDouble("discountValue", 0.0)
+                    val expMs = if (o.has("expiryDateEpochMs") && !o.isNull("expiryDateEpochMs")) o.optLong("expiryDateEpochMs") else null
                     CartItem(
-                        productId = o.optString("productId"),
+                        productId = prodId,
                         name = o.optString("name"),
                         sku = o.optString("sku"),
                         unit = o.optString("unit", "PCs"),
                         unitPrice = o.optDouble("unitPrice", 0.0),
                         quantity = o.optDouble("quantity", 1.0),
-                        discountType = DiscountType.entries.firstOrNull { it.name == o.optString("discountType") }
-                            ?: DiscountType.NONE,
-                        discountValue = o.optDouble("discountValue", 0.0),
-                        expiryDateEpochMs = if (o.has("expiryDateEpochMs")) o.optLong("expiryDateEpochMs") else null,
-                        unitCost = heldCost
+                        discountType = discType,
+                        discountValue = discVal,
+                        expiryDateEpochMs = expMs,
+                        unitCost = heldCost,
+                        lineKey = o.optString("lineKey").ifBlank { BatchManager.buildLineKey(prodId, discType, discVal, expMs) },
+                        batchId = o.optString("batchId").takeIf { it.isNotBlank() },
+                        batchAllocations = allocs,
+                        manualDiscountOverride = o.optBoolean("manualDiscountOverride", false)
                     )
                 }
                 _cartItems.value = restored
@@ -681,17 +1078,27 @@ class SwiftPosViewModel(
     fun deleteHeldOrder(orderId: String) {
         val target = heldOrders.value.firstOrNull { it.id == orderId }
         val staffName = _currentStaff.value?.name ?: "Admin"
-        viewModelScope.launch {
-            repository.deleteHeldOrder(orderId)
-            repository.logAuditEvent(
-                actionType = AuditActionType.VOID,
-                entityId = orderId,
-                summary = "Held Order Voided: ${target?.label ?: orderId}",
-                details = "Held order deleted from queue",
-                amountDelta = null,
-                cashierName = staffName
-            )
-            triggerImmediateDriveSync("Held order removed")
+        val summary = "Held Order Voided: ${target?.label ?: orderId}"
+        runWithManagerApproval(
+            action = ManagerApprovalAction.VOID,
+            entityId = orderId,
+            summary = summary,
+            details = "Held order deleted from queue",
+            amountDelta = null
+        ) { approver ->
+            viewModelScope.launch {
+                repository.deleteHeldOrder(orderId)
+                repository.logAuditEvent(
+                    actionType = AuditActionType.VOID,
+                    entityId = orderId,
+                    summary = summary,
+                    details = "Held order deleted from queue",
+                    amountDelta = null,
+                    cashierName = staffName,
+                    approverName = approver?.name
+                )
+                triggerImmediateDriveSync("Held order removed")
+            }
         }
     }
 
@@ -729,7 +1136,8 @@ class SwiftPosViewModel(
                 unitPrice = it.unitPrice,
                 discountAmount = it.lineDiscountAmount,
                 refundedQty = 0.0,
-                unitCost = it.unitCost
+                unitCost = it.unitCost,
+                batchAllocations = it.batchAllocations
             )
         }
         val totalCostSnapshot = PosCalculations.round2(
@@ -869,7 +1277,8 @@ class SwiftPosViewModel(
                     summary = "Discount on ${sale.receiptNumber}",
                     details = discParts,
                     amountDelta = -totalDiscount,
-                    cashierName = cashier
+                    cashierName = cashier,
+                    approverName = lastApprovedDiscountApproverName
                 )
             }
             clearCart(recordVoidAudit = false)
@@ -889,9 +1298,29 @@ class SwiftPosViewModel(
     fun saveProduct(product: ProductEntity) {
         val staffName = _currentStaff.value?.name ?: "Admin"
         viewModelScope.launch {
-            repository.saveProduct(product, staffName)
-            triggerImmediateDriveSync("Product registered: ${product.name}")
-            emitMessage("Saved ${product.name}")
+            val existing = products.value.firstOrNull { it.id == product.id }
+                ?: repository.getProductByIdOnce(product.id)
+            val isPriceOverride = existing != null && abs(existing.price - product.price) > 0.005
+            if (isPriceOverride) {
+                val prev = existing!!
+                runWithManagerApproval(
+                    action = ManagerApprovalAction.PRICE_OVERRIDE,
+                    entityId = product.id,
+                    summary = "Price Override: ${product.name}",
+                    details = "Price ${String.format(Locale.US, "%.2f", prev.price)} -> ${String.format(Locale.US, "%.2f", product.price)}",
+                    amountDelta = PosCalculations.round2(product.price - prev.price)
+                ) { approver ->
+                    viewModelScope.launch {
+                        repository.saveProduct(product, staffName, approverName = approver?.name)
+                        triggerImmediateDriveSync("Product price updated: ${product.name}")
+                        emitMessage("Saved ${product.name}")
+                    }
+                }
+            } else {
+                repository.saveProduct(product, staffName)
+                triggerImmediateDriveSync("Product registered: ${product.name}")
+                emitMessage("Saved ${product.name}")
+            }
         }
     }
 
@@ -918,22 +1347,63 @@ class SwiftPosViewModel(
     }
 
     fun deleteProduct(product: ProductEntity) {
-        viewModelScope.launch {
-            repository.deleteProduct(product.id)
-            triggerImmediateDriveSync("Product deleted: ${product.name}")
-            emitMessage("Deleted ${product.name}")
+        val staffName = _currentStaff.value?.name ?: "Admin"
+        runWithManagerApproval(
+            action = ManagerApprovalAction.PRODUCT_DELETE,
+            entityId = product.id,
+            summary = "Delete Product: ${product.name}",
+            details = "SKU ${product.sku.ifBlank { "-" }} • Stock ${com.example.util.SmsHelper.formatQuantity(product.stock)} ${product.unit}",
+            amountDelta = null
+        ) { approver ->
+            viewModelScope.launch {
+                repository.deleteProduct(product.id, staffName, approverName = approver?.name)
+                triggerImmediateDriveSync("Product deleted: ${product.name}")
+                emitMessage("Deleted ${product.name}")
+            }
         }
     }
 
-    fun adjustStock(productId: String, delta: Double, reason: String) {
+    fun adjustStock(
+        productId: String,
+        delta: Double,
+        reason: String,
+        expiryDateEpochMs: Long? = null,
+        costPerUnit: Double? = null
+    ) {
         val staff = _currentStaff.value?.name ?: "Admin"
         viewModelScope.launch {
-            val res = repository.adjustStock(productId, delta, reason, staff)
+            val res = repository.adjustStock(
+                productId = productId,
+                delta = delta,
+                reason = reason,
+                staffName = staff,
+                expiryDateEpochMs = expiryDateEpochMs,
+                costPerUnit = costPerUnit
+            )
             res.onSuccess { p ->
                 triggerImmediateDriveSync("Stock updated: ${p.name}")
                 emitMessage("Updated ${p.name} stock to ${com.example.util.SmsHelper.formatQuantity(p.stock)} ${p.unit}")
             }.onFailure { err ->
                 emitMessage(err.message ?: "Stock update failed", isWarning = true)
+            }
+        }
+    }
+
+    fun writeOffExpiredStock(productId: String? = null) {
+        val staff = _currentStaff.value?.name ?: "Admin"
+        val strings = com.example.i18n.Translations.forCode(settings.value.languageCode)
+        viewModelScope.launch {
+            val res = repository.writeOffExpiredStock(staffName = staff, productId = productId)
+            res.onSuccess { outcome ->
+                if (outcome.batchesRemoved == 0) {
+                    emitMessage(strings.noExpiredStockMessage)
+                } else {
+                    triggerImmediateDriveSync("Expired stock write-off")
+                    val unitsText = com.example.util.SmsHelper.formatQuantity(outcome.totalUnitsWrittenOff)
+                    emitMessage("${strings.writeOffSuccessPrefix}: $unitsText (${outcome.batchesRemoved})")
+                }
+            }.onFailure { err ->
+                emitMessage(err.message ?: "Write-off failed", isWarning = true)
             }
         }
     }
@@ -1051,13 +1521,33 @@ class SwiftPosViewModel(
             return
         }
         val staffName = _currentStaff.value?.name ?: "Admin"
-        viewModelScope.launch {
-            val res = repository.processRefund(sale.id, refundQuantities, refundAmount, staffName)
-            res.onSuccess {
-                triggerImmediateDriveSync("Refund: ${sale.receiptNumber}")
-                emitMessage("Refund processed & stock restored")
-            }.onFailure { err ->
-                emitMessage(err.message ?: "Refund failed", isWarning = true)
+        val resolvedQtys = PosCalculations.resolveRefundQtyPerLine(sale.parsedItems, refundQuantities)
+        val refundSummaryDetails = sale.parsedItems.mapIndexedNotNull { idx, item ->
+            val q = resolvedQtys[idx]
+            if (q > 0.0001) "${item.name} x${com.example.util.SmsHelper.formatQuantity(q)}" else null
+        }.joinToString(", ").ifBlank { sale.receiptNumber }
+
+        runWithManagerApproval(
+            action = ManagerApprovalAction.REFUND,
+            entityId = sale.id,
+            summary = "Refund ${sale.receiptNumber}",
+            details = refundSummaryDetails,
+            amountDelta = -PosCalculations.round2(refundAmount)
+        ) { approver ->
+            viewModelScope.launch {
+                val res = repository.processRefund(
+                    saleId = sale.id,
+                    refundQuantities = refundQuantities,
+                    refundAmount = refundAmount,
+                    staffName = staffName,
+                    approverName = approver?.name
+                )
+                res.onSuccess {
+                    triggerImmediateDriveSync("Refund: ${sale.receiptNumber}")
+                    emitMessage("Refund processed & stock restored")
+                }.onFailure { err ->
+                    emitMessage(err.message ?: "Refund failed", isWarning = true)
+                }
             }
         }
     }
@@ -1069,8 +1559,81 @@ class SwiftPosViewModel(
             shift = shift,
             sales = sales.value,
             creditPayments = creditPayments.value,
-            auditLogs = auditLogs.value
+            auditLogs = auditLogs.value,
+            cashMovements = cashMovements.value
         )
+    }
+
+    fun recordCashMovement(
+        type: CashMovementType,
+        amount: Double,
+        reason: String,
+        onComplete: ((Result<CashMovementEntity>) -> Unit)? = null
+    ) {
+        val roundedAmount = PosCalculations.round2(amount)
+        if (roundedAmount <= 0.0 || amount.isNaN() || amount.isInfinite()) {
+            val err = IllegalArgumentException("Amount must be greater than 0")
+            emitMessage("Enter a valid amount greater than 0", isWarning = true)
+            onComplete?.invoke(Result.failure(err))
+            return
+        }
+        val cleanReason = reason.trim()
+        if (cleanReason.isBlank()) {
+            val err = IllegalArgumentException("Reason is required")
+            emitMessage("Please enter a reason", isWarning = true)
+            onComplete?.invoke(Result.failure(err))
+            return
+        }
+
+        viewModelScope.launch {
+            val openShift = activeOpenShift.value ?: repository.getOpenShiftOnce()
+            if (openShift == null) {
+                val err = IllegalStateException("No open shift for cash movement")
+                emitMessage("Open a shift first before recording cash movements", isWarning = true)
+                onComplete?.invoke(Result.failure(err))
+                return@launch
+            }
+            val currentSettings = repository.getSettingsOnce() ?: settings.value
+            val staffName = _currentStaff.value?.name ?: "Staff"
+            val currency = currentSettings.currencyCode
+            val executeMovement: (StaffEntity?) -> Unit = { approver ->
+                viewModelScope.launch {
+                    val res = repository.recordCashMovement(
+                        shiftId = openShift.id,
+                        type = type,
+                        amount = roundedAmount,
+                        reason = cleanReason,
+                        staffName = staffName,
+                        approverName = approver?.name
+                    )
+                    res.onSuccess { saved ->
+                        val label = if (type == CashMovementType.CASH_IN) "Cash In" else "Cash Out"
+                        triggerImmediateDriveSync("$label: ${saved.amount}")
+                        emitMessage(
+                            "$label recorded: ${com.example.i18n.SupportedLocales.formatMoney(saved.amount, currency)}"
+                        )
+                    }.onFailure { err ->
+                        emitMessage(err.message ?: "Unable to record cash movement", isWarning = true)
+                    }
+                    onComplete?.invoke(res)
+                }
+            }
+
+            if (type == CashMovementType.CASH_OUT) {
+                runWithManagerApproval(
+                    action = ManagerApprovalAction.CASH_OUT,
+                    entityId = openShift.id,
+                    summary = "Cash Out ${com.example.i18n.SupportedLocales.formatMoney(roundedAmount, currency)}",
+                    details = "Reason: $cleanReason • Limit ${com.example.i18n.SupportedLocales.formatMoney(currentSettings.approvalCashOutLimit, currency)}",
+                    amountDelta = -roundedAmount,
+                    cashOutAmount = roundedAmount,
+                    settingsOverride = currentSettings,
+                    onApproved = executeMovement
+                )
+            } else {
+                executeMovement(null)
+            }
+        }
     }
 
     fun openShift(openingCash: Double, notes: String? = null, onOpened: ((ShiftEntity) -> Unit)? = null) {
@@ -1103,6 +1666,144 @@ class SwiftPosViewModel(
             }.onFailure { err ->
                 emitMessage(err.message ?: "Unable to close shift", isWarning = true)
             }
+        }
+    }
+
+    // --- EXPENSES (ADMIN ONLY) ---
+
+    fun saveExpense(expense: ExpenseEntity, onResult: ((Result<ExpenseEntity>) -> Unit)? = null) {
+        if (_currentStaff.value?.staffRole != StaffRole.ADMIN) {
+            val err = IllegalAccessException("Admin access required")
+            emitMessage("Admin access required", isWarning = true)
+            onResult?.invoke(Result.failure(err))
+            return
+        }
+        viewModelScope.launch {
+            val res = repository.saveExpense(expense)
+            res.onSuccess { saved ->
+                triggerImmediateDriveSync("Expense saved: ${saved.category}")
+                emitMessage("Expense saved: ${saved.category}")
+            }.onFailure { err ->
+                emitMessage(err.message ?: "Unable to save expense", isWarning = true)
+            }
+            onResult?.invoke(res)
+        }
+    }
+
+    fun deleteExpense(expense: ExpenseEntity) {
+        if (_currentStaff.value?.staffRole != StaffRole.ADMIN) {
+            emitMessage("Admin access required", isWarning = true)
+            return
+        }
+        viewModelScope.launch {
+            repository.deleteExpense(expense.id)
+            triggerImmediateDriveSync("Expense deleted: ${expense.category}")
+            emitMessage("Expense deleted")
+        }
+    }
+
+    fun refreshRecurringExpenses() {
+        viewModelScope.launch {
+            val generated = repository.ensureRecurringMonthlyExpenses()
+            if (generated.isNotEmpty()) {
+                triggerImmediateDriveSync("Generated ${generated.size} recurring monthly expense(s)")
+            }
+        }
+    }
+
+    // --- SUPPLIERS & PURCHASES (ADMIN ONLY) ---
+
+    fun saveSupplier(
+        supplier: SupplierEntity,
+        onResult: ((Result<SupplierEntity>) -> Unit)? = null
+    ) {
+        if (_currentStaff.value?.staffRole != StaffRole.ADMIN) {
+            val err = IllegalAccessException("Admin access required")
+            emitMessage("Admin access required", isWarning = true)
+            onResult?.invoke(Result.failure(err))
+            return
+        }
+        viewModelScope.launch {
+            val res = repository.saveSupplier(supplier)
+            res.onSuccess { saved ->
+                triggerImmediateDriveSync("Supplier saved: ${saved.name}")
+                emitMessage("Supplier saved: ${saved.name}")
+            }.onFailure { err ->
+                emitMessage(err.message ?: "Unable to save supplier", isWarning = true)
+            }
+            onResult?.invoke(res)
+        }
+    }
+
+    fun recordPurchase(
+        supplierId: String,
+        invoiceNumber: String,
+        items: List<PurchaseLineItem>,
+        paidAmount: Double,
+        dateEpochMs: Long,
+        notes: String = "",
+        onResult: ((Result<PurchaseEntity>) -> Unit)? = null
+    ) {
+        val staff = _currentStaff.value
+        if (staff?.staffRole != StaffRole.ADMIN) {
+            val err = IllegalAccessException("Admin access required")
+            emitMessage("Admin access required", isWarning = true)
+            onResult?.invoke(Result.failure(err))
+            return
+        }
+        viewModelScope.launch {
+            val res = repository.recordPurchase(
+                supplierId = supplierId,
+                invoiceNumber = invoiceNumber,
+                items = items,
+                paidAmount = paidAmount,
+                dateEpochMs = dateEpochMs,
+                receivedBy = staff.name,
+                notes = notes
+            )
+            res.onSuccess { saved ->
+                triggerImmediateDriveSync("Stock received: ${saved.invoiceNumber}")
+                emitMessage("Stock received & weighted average cost updated (#${saved.invoiceNumber})")
+            }.onFailure { err ->
+                emitMessage(err.message ?: "Unable to record purchase", isWarning = true)
+            }
+            onResult?.invoke(res)
+        }
+    }
+
+    fun recordSupplierPayment(
+        supplierId: String,
+        amount: Double,
+        paymentMethod: String,
+        purchaseId: String? = null,
+        notes: String = "",
+        onResult: ((Result<SupplierPaymentEntity>) -> Unit)? = null
+    ) {
+        val staff = _currentStaff.value
+        if (staff?.staffRole != StaffRole.ADMIN) {
+            val err = IllegalAccessException("Admin access required")
+            emitMessage("Admin access required", isWarning = true)
+            onResult?.invoke(Result.failure(err))
+            return
+        }
+        viewModelScope.launch {
+            val res = repository.recordSupplierPayment(
+                supplierId = supplierId,
+                amount = amount,
+                paymentMethod = paymentMethod,
+                paidBy = staff.name,
+                purchaseId = purchaseId,
+                notes = notes
+            )
+            res.onSuccess { pay ->
+                triggerImmediateDriveSync("Supplier payment: ${pay.supplierName}")
+                emitMessage(
+                    "Paid ${com.example.i18n.SupportedLocales.formatMoney(pay.amount, settings.value.currencyCode)} to ${pay.supplierName}"
+                )
+            }.onFailure { err ->
+                emitMessage(err.message ?: "Unable to record supplier payment", isWarning = true)
+            }
+            onResult?.invoke(res)
         }
     }
 

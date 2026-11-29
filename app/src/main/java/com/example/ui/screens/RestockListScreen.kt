@@ -31,13 +31,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddShoppingCart
+import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Remove
@@ -47,16 +50,21 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -72,6 +80,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.ProductEntity
@@ -90,12 +99,15 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.SuccessGreen
 import com.example.ui.theme.WarningAmber
 import com.example.util.SmsHelper
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 private val WhatsAppGreen = Color(0xFF16A34A)
 private val CriticalOrange = Color(0xFFEA580C)
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun RestockListScreen(
     products: List<ProductEntity>,
@@ -104,7 +116,7 @@ fun RestockListScreen(
     strings: AppStrings,
     isAdmin: Boolean,
     onBack: () -> Unit,
-    onApplyRestock: (productId: String, quantity: Double, reason: String) -> Unit,
+    onApplyRestock: (productId: String, quantity: Double, reason: String, expiryDateEpochMs: Long?) -> Unit,
     onStatusMessage: (String) -> Unit
 ) {
     BackHandler { onBack() }
@@ -547,22 +559,86 @@ fun RestockListScreen(
         }
     }
 
-    confirmingRestockItem?.let { (item, qty) ->
+    confirmingRestockItem?.let { (item, initialQty) ->
+        val fmt = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
+        val utcFmt = remember {
+            SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+                isLenient = false
+            }
+        }
+        var qtyText by remember(item.product.id, initialQty) {
+            mutableStateOf(SmsHelper.formatQuantity(initialQty))
+        }
+        var expiryText by remember(item.product.id) { mutableStateOf("") }
+        var showExpiryDatePicker by remember { mutableStateOf(false) }
+        val parsedQty = qtyText.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+
         AlertDialog(
             onDismissRequest = { confirmingRestockItem = null },
             title = { Text("${strings.markRestocked}: ${item.product.name}") },
             text = {
-                Text(
-                    "Add +${SmsHelper.formatQuantity(qty)} ${item.product.unit} to inventory? " +
-                        "New stock will be ${SmsHelper.formatQuantity(item.product.stock + qty)} ${item.product.unit}."
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Current stock: ${SmsHelper.formatQuantity(item.product.stock)} ${item.product.unit} • " +
+                            "New stock: ${SmsHelper.formatQuantity(item.product.stock + parsedQty)} ${item.product.unit}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = qtyText,
+                        onValueChange = { qtyText = it.filter { c -> c.isDigit() || c == '.' } },
+                        label = { Text("Quantity (${item.product.unit})") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("restock_dialog_qty_input")
+                    )
+                    OutlinedTextField(
+                        value = expiryText,
+                        onValueChange = {},
+                        readOnly = true,
+                        label = { Text(strings.batchExpiryDateLabel) },
+                        placeholder = { Text("YYYY-MM-DD (${strings.noExpiryLabel})") },
+                        trailingIcon = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (expiryText.isNotBlank()) {
+                                    IconButton(onClick = { expiryText = "" }) {
+                                        Icon(Icons.Default.Close, contentDescription = "Clear expiry date")
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { showExpiryDatePicker = true },
+                                    modifier = Modifier.testTag("restock_dialog_expiry_picker_button")
+                                ) {
+                                    Icon(Icons.Default.CalendarMonth, contentDescription = "Pick expiry date")
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showExpiryDatePicker = true }
+                            .testTag("restock_dialog_expiry_input")
+                    )
+                }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        onApplyRestock(item.product.id, qty, "Smart Restock")
-                        confirmingRestockItem = null
+                        if (parsedQty > 0.0) {
+                            val parsedExpiryMs = expiryText.trim().takeIf { it.isNotBlank() }?.let { raw ->
+                                runCatching {
+                                    fmt.isLenient = false
+                                    fmt.parse(raw)?.time
+                                }.getOrNull()
+                            }
+                            onApplyRestock(item.product.id, parsedQty, "Smart Restock", parsedExpiryMs)
+                            confirmingRestockItem = null
+                        }
                     },
+                    enabled = parsedQty > 0.0,
                     modifier = Modifier.testTag("restock_confirm_apply_button")
                 ) {
                     Text(strings.markRestocked)
@@ -574,6 +650,37 @@ fun RestockListScreen(
                 }
             }
         )
+
+        if (showExpiryDatePicker) {
+            val initialSelectedUtcMillis = remember(expiryText) {
+                val parsed = expiryText.trim().takeIf { it.isNotBlank() }?.let { raw ->
+                    runCatching { utcFmt.parse(raw)?.time }.getOrNull()
+                }
+                parsed ?: runCatching { utcFmt.parse(fmt.format(Date()))?.time }.getOrNull()
+                    ?: System.currentTimeMillis()
+            }
+            val datePickerState = rememberDatePickerState(
+                initialSelectedDateMillis = initialSelectedUtcMillis
+            )
+            DatePickerDialog(
+                onDismissRequest = { showExpiryDatePicker = false },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            datePickerState.selectedDateMillis?.let { selectedUtcMs ->
+                                expiryText = utcFmt.format(Date(selectedUtcMs))
+                            }
+                            showExpiryDatePicker = false
+                        }
+                    ) { Text("OK") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showExpiryDatePicker = false }) { Text("Cancel") }
+                }
+            ) {
+                DatePicker(state = datePickerState)
+            }
+        }
     }
 }
 

@@ -19,6 +19,7 @@ import com.example.data.remote.GoogleDriveSyncRepository
 import com.example.data.repository.PosRepository
 import com.example.util.EscPosPrinter
 import com.example.util.ExportHelper
+import com.example.util.PinSecurity
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.After
@@ -58,28 +59,35 @@ class SwiftPosRobolectricTest {
     @Test
     fun defaultsSeedAdmin1234AndCashier0000_withoutForbiddenDisplayName() = runTest {
         repository.initializeDefaults()
-        val admin = repository.authenticatePin("1234")
-        val cashier = repository.authenticatePin("0000")
+        val admin = repository.authenticateStaff("staff_admin", "1234")
+        val cashier = repository.authenticateStaff("staff_cashier", "0000")
         assertNotNull(admin)
         assertNotNull(cashier)
         assertEquals("Admin", admin?.name)
         assertEquals("ADMIN", admin?.role)
+        assertTrue(PinSecurity.isHashedPin(admin!!.pinHash))
+        assertTrue(admin.mustChangePin)
         assertEquals("Cashier", cashier?.name)
         assertEquals("CASHIER", cashier?.role)
+        assertTrue(PinSecurity.isHashedPin(cashier!!.pinHash))
+        assertTrue(cashier.mustChangePin)
     }
 
     @Test
-    fun updateStaffPin_enforcesConfirmationAndDuplicatePinCheck() = runTest {
+    fun updateStaffPin_enforcesConfirmationAndDefaultPinCheck() = runTest {
         repository.initializeDefaults()
-        val dupResult = repository.updateStaffPin("staff_admin", "0000", "0000")
-        assertTrue(dupResult.isFailure)
+        val defaultResult = repository.updateStaffPin("staff_admin", "0000", "0000")
+        assertTrue(defaultResult.isFailure)
 
         val mismatchResult = repository.updateStaffPin("staff_admin", "5678", "5679")
         assertTrue(mismatchResult.isFailure)
 
         val okResult = repository.updateStaffPin("staff_admin", "5678", "5678")
         assertTrue(okResult.isSuccess)
-        assertEquals("Admin", repository.authenticatePin("5678")?.name)
+        val updated = repository.authenticateStaff("staff_admin", "5678")
+        assertEquals("Admin", updated?.name)
+        assertEquals(false, updated?.mustChangePin)
+        assertNull(repository.authenticateStaff("staff_admin", "1234"))
     }
 
     @Test
@@ -228,7 +236,16 @@ class SwiftPosRobolectricTest {
                 bluetoothPrinterName = "Thermal-58",
                 bluetoothPrinterAddress = "AA:BB:CC:DD:EE:FF"
             ),
-            staff = listOf(StaffEntity("staff_admin", "Admin", "ADMIN", "1234", now - 5_000L)),
+            staff = listOf(
+                StaffEntity(
+                    id = "staff_admin",
+                    name = "Admin",
+                    role = "ADMIN",
+                    pinHash = PinSecurity.hashPin("1234"),
+                    mustChangePin = true,
+                    createdAtMs = now - 5_000L
+                )
+            ),
             products = listOf(
                 ProductEntity("p1", "Milk", "M1", "111", "Dairy", 6.0, 4.0, 8.0, 2.0, "Bottle", updatedAtMs = now),
                 ProductEntity("p_deleted", "Old Item", "O1", "222", "Snacks", 3.0, 1.0, 5.0, 1.0, "Pack", updatedAtMs = now - 50_000L)
@@ -268,8 +285,22 @@ class SwiftPosRobolectricTest {
                 bluetoothPrinterAddress = null
             ),
             staff = listOf(
-                StaffEntity("staff_admin", "Admin", "ADMIN", "1234", now - 5_000L),
-                StaffEntity("staff_2", "Remote Cashier", "CASHIER", "5555", now)
+                StaffEntity(
+                    id = "staff_admin",
+                    name = "Admin",
+                    role = "ADMIN",
+                    pinHash = PinSecurity.hashPin("1234"),
+                    mustChangePin = true,
+                    createdAtMs = now - 5_000L
+                ),
+                StaffEntity(
+                    id = "staff_2",
+                    name = "Remote Cashier",
+                    role = "CASHIER",
+                    pinHash = PinSecurity.hashPin("5555"),
+                    mustChangePin = false,
+                    createdAtMs = now
+                )
             ),
             products = listOf(
                 ProductEntity("p1", "Milk Old", "M1", "111", "Dairy", 5.5, 4.0, 10.0, 2.0, "Bottle", updatedAtMs = now - 20_000L)

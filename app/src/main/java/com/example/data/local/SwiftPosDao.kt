@@ -15,8 +15,11 @@ interface SwiftPosDao {
     @Query("SELECT * FROM staff")
     suspend fun getAllStaffOnce(): List<StaffEntity>
 
-    @Query("SELECT * FROM staff WHERE pin = :pin LIMIT 1")
-    suspend fun findStaffByPin(pin: String): StaffEntity?
+    @Query("SELECT * FROM staff WHERE id = :staffId LIMIT 1")
+    suspend fun getStaffById(staffId: String): StaffEntity?
+
+    @Query("SELECT * FROM staff WHERE name = :name COLLATE NOCASE LIMIT 1")
+    suspend fun findStaffByName(name: String): StaffEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertStaff(staff: StaffEntity)
@@ -46,24 +49,70 @@ interface SwiftPosDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertProducts(products: List<ProductEntity>)
 
+    @Query("UPDATE products SET stock = :newStock WHERE id = :productId")
+    suspend fun updateProductStockOnly(productId: String, newStock: Double)
+
+    @Query("UPDATE products SET stock = :newStock, expiryDateEpochMs = :expiryDateEpochMs WHERE id = :productId")
+    suspend fun updateProductStockAndExpiry(productId: String, newStock: Double, expiryDateEpochMs: Long?)
+
     @Query("DELETE FROM products WHERE id = :id")
     suspend fun deleteProductById(id: String)
 
-    // --- STOCK LOGS ---
-    @Query("SELECT * FROM stock_logs ORDER BY timestampMs DESC LIMIT 300")
+    // --- PRODUCT BATCHES (FEFO EXPIRY TRACKING) ---
+    @Query("SELECT * FROM batches ORDER BY CASE WHEN expiryDateEpochMs IS NULL THEN 1 ELSE 0 END ASC, expiryDateEpochMs ASC, receivedAtMs ASC, id ASC")
+    fun observeAllBatches(): Flow<List<BatchEntity>>
+
+    @Query("SELECT * FROM batches WHERE productId = :productId ORDER BY CASE WHEN expiryDateEpochMs IS NULL THEN 1 ELSE 0 END ASC, expiryDateEpochMs ASC, receivedAtMs ASC, id ASC")
+    fun observeBatchesForProduct(productId: String): Flow<List<BatchEntity>>
+
+    @Query("SELECT * FROM batches")
+    suspend fun getAllBatchesOnce(): List<BatchEntity>
+
+    @Query("SELECT * FROM batches WHERE productId = :productId ORDER BY CASE WHEN expiryDateEpochMs IS NULL THEN 1 ELSE 0 END ASC, expiryDateEpochMs ASC, receivedAtMs ASC, id ASC")
+    suspend fun getBatchesForProductOnce(productId: String): List<BatchEntity>
+
+    @Query("SELECT * FROM batches WHERE id = :id LIMIT 1")
+    suspend fun getBatchById(id: String): BatchEntity?
+
+    @Query("SELECT COALESCE(SUM(quantity), 0.0) FROM batches WHERE productId = :productId")
+    suspend fun sumBatchQuantitiesForProduct(productId: String): Double
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertBatch(batch: BatchEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertBatches(batches: List<BatchEntity>)
+
+    @Query("DELETE FROM batches WHERE id = :id")
+    suspend fun deleteBatchById(id: String)
+
+    @Query("DELETE FROM batches WHERE productId = :productId")
+    suspend fun deleteBatchesForProduct(productId: String)
+
+    // --- STOCK LOGS (APPEND-ONLY LEDGER) ---
+    @Query("SELECT * FROM stock_logs ORDER BY timestampMs DESC")
     fun observeStockLogs(): Flow<List<StockLogEntity>>
 
-    @Query("SELECT * FROM stock_logs ORDER BY timestampMs DESC LIMIT 500")
+    @Query("SELECT * FROM stock_logs ORDER BY timestampMs DESC")
     suspend fun getAllStockLogsOnce(): List<StockLogEntity>
 
     @Query("SELECT * FROM stock_logs WHERE id = :id LIMIT 1")
     suspend fun getStockLogById(id: String): StockLogEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertStockLog(log: StockLogEntity)
+    @Query("SELECT COALESCE(SUM(delta), 0.0) FROM stock_logs WHERE productId = :productId")
+    suspend fun sumStockDeltasForProduct(productId: String): Double
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertStockLog(log: StockLogEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertStockLogs(logs: List<StockLogEntity>)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertStockLogs(logs: List<StockLogEntity>)
+    suspend fun upsertArchivedStockLog(log: StockLogEntity)
+
+    @Query("DELETE FROM stock_logs WHERE productId = :productId AND id != :archiveId AND timestampMs <= :watermarkMs")
+    suspend fun deleteCompactedStockLogs(productId: String, archiveId: String, watermarkMs: Long)
 
     // --- SALES ---
     @Query("SELECT * FROM sales ORDER BY timestampMs DESC")
@@ -202,6 +251,86 @@ interface SwiftPosDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertLoyaltyMembers(members: List<LoyaltyMemberEntity>)
+
+    // --- EXPENSES (ADMIN ONLY) ---
+    @Query("SELECT * FROM expenses ORDER BY dateEpochMs DESC, updatedAtMs DESC")
+    fun observeExpenses(): Flow<List<ExpenseEntity>>
+
+    @Query("SELECT * FROM expenses ORDER BY dateEpochMs DESC, updatedAtMs DESC")
+    suspend fun getAllExpensesOnce(): List<ExpenseEntity>
+
+    @Query("SELECT * FROM expenses WHERE id = :id LIMIT 1")
+    suspend fun getExpenseById(id: String): ExpenseEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertExpense(expense: ExpenseEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertExpenses(expenses: List<ExpenseEntity>)
+
+    @Query("DELETE FROM expenses WHERE id = :id")
+    suspend fun deleteExpenseById(id: String)
+
+    // --- SUPPLIERS & PURCHASES (ADMIN ONLY) ---
+    @Query("SELECT * FROM suppliers ORDER BY name ASC")
+    fun observeSuppliers(): Flow<List<SupplierEntity>>
+
+    @Query("SELECT * FROM suppliers ORDER BY name ASC")
+    suspend fun getAllSuppliersOnce(): List<SupplierEntity>
+
+    @Query("SELECT * FROM suppliers WHERE id = :id LIMIT 1")
+    suspend fun getSupplierById(id: String): SupplierEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSupplier(supplier: SupplierEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSuppliers(suppliers: List<SupplierEntity>)
+
+    @Query("SELECT * FROM purchases ORDER BY dateEpochMs DESC, createdAtMs DESC")
+    fun observePurchases(): Flow<List<PurchaseEntity>>
+
+    @Query("SELECT * FROM purchases ORDER BY dateEpochMs DESC, createdAtMs DESC")
+    suspend fun getAllPurchasesOnce(): List<PurchaseEntity>
+
+    @Query("SELECT * FROM purchases WHERE id = :id LIMIT 1")
+    suspend fun getPurchaseById(id: String): PurchaseEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPurchase(purchase: PurchaseEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPurchases(purchases: List<PurchaseEntity>)
+
+    @Query("SELECT * FROM supplier_payments ORDER BY timestampMs DESC")
+    fun observeSupplierPayments(): Flow<List<SupplierPaymentEntity>>
+
+    @Query("SELECT * FROM supplier_payments ORDER BY timestampMs DESC")
+    suspend fun getAllSupplierPaymentsOnce(): List<SupplierPaymentEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSupplierPayment(payment: SupplierPaymentEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSupplierPayments(payments: List<SupplierPaymentEntity>)
+
+    // --- SHIFT CASH MOVEMENTS (CASH IN / CASH OUT) ---
+
+    @Query("SELECT * FROM cash_movements ORDER BY timestampMs DESC")
+    fun observeCashMovements(): Flow<List<CashMovementEntity>>
+
+    @Query("SELECT * FROM cash_movements WHERE shiftId = :shiftId ORDER BY timestampMs ASC")
+    fun observeCashMovementsForShift(shiftId: String): Flow<List<CashMovementEntity>>
+
+    @Query("SELECT * FROM cash_movements ORDER BY timestampMs DESC")
+    suspend fun getAllCashMovementsOnce(): List<CashMovementEntity>
+
+    @Query("SELECT * FROM cash_movements WHERE shiftId = :shiftId ORDER BY timestampMs ASC")
+    suspend fun getCashMovementsForShiftOnce(shiftId: String): List<CashMovementEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCashMovement(movement: CashMovementEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCashMovements(movements: List<CashMovementEntity>)
 }
-
-

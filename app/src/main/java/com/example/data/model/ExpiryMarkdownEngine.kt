@@ -1,6 +1,7 @@
 package com.example.data.model
 
 import androidx.compose.runtime.Immutable
+import com.example.data.local.BatchEntity
 import com.example.data.local.ProductEntity
 import com.example.data.local.StoreSettingsEntity
 import org.json.JSONArray
@@ -74,7 +75,8 @@ data class ExpiryMarkdownSuggestion(
     val matchedRule: ExpiryMarkdownRule,
     val suggestedDiscountPercent: Double,
     val markdownPrice: Double,
-    val savingsAmount: Double
+    val savingsAmount: Double,
+    val batchId: String? = null
 )
 
 /**
@@ -94,6 +96,37 @@ object ExpiryMarkdownEngine {
         if (!settings.expiryMarkdownEnabled) return 30
         val rules = ExpiryMarkdownRule.parseRulesJson(settings.expiryMarkdownRulesJson)
         return maxOf(30, rules.maxOfOrNull { it.daysThreshold } ?: 30)
+    }
+
+    fun suggestMarkdownForBatch(
+        product: ProductEntity,
+        batch: BatchEntity,
+        settings: StoreSettingsEntity,
+        nowMs: Long = System.currentTimeMillis()
+    ): ExpiryMarkdownSuggestion? {
+        if (batch.quantity <= 0.0001) return null
+        return suggestMarkdown(
+            productId = product.id,
+            productName = product.name,
+            currentPrice = product.price,
+            expiryDateEpochMs = batch.expiryDateEpochMs,
+            enabled = settings.expiryMarkdownEnabled,
+            rules = ExpiryMarkdownRule.parseRulesJson(settings.expiryMarkdownRulesJson),
+            nowMs = nowMs
+        )?.copy(batchId = batch.id)
+    }
+
+    fun bestMarkdownForBatches(
+        product: ProductEntity,
+        batches: List<BatchEntity>,
+        settings: StoreSettingsEntity,
+        nowMs: Long = System.currentTimeMillis()
+    ): ExpiryMarkdownSuggestion? {
+        val active = batches.filter { it.productId == product.id && it.quantity > 0.0001 }
+        if (active.isEmpty()) return suggestMarkdown(product, settings, nowMs)
+        return active
+            .mapNotNull { suggestMarkdownForBatch(product, it, settings, nowMs) }
+            .maxByOrNull { it.suggestedDiscountPercent }
     }
 
     fun suggestMarkdown(

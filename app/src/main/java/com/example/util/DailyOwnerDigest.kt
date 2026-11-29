@@ -14,6 +14,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.data.local.BatchEntity
 import com.example.data.local.CreditPaymentEntity
 import com.example.data.local.ProductEntity
 import com.example.data.local.SaleEntity
@@ -28,6 +29,17 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
+data class BatchExpiryDigestItem(
+    val batchId: String,
+    val productId: String,
+    val productName: String,
+    val unit: String,
+    val quantity: Double,
+    val expiryDateEpochMs: Long,
+    val daysRemaining: Int,
+    val isExpired: Boolean
+)
+
 data class DailyDigestSummary(
     val dateLabel: String,
     val salesCount: Int,
@@ -35,13 +47,14 @@ data class DailyDigestSummary(
     val grossProfit: Double,
     val utangCollected: Double,
     val lowStockCount: Int,
-    val outOfStockCount: Int
+    val outOfStockCount: Int,
+    val expiringBatches: List<BatchExpiryDigestItem> = emptyList()
 )
 
 /**
  * Pure, zero-cost on-device calculator for the Daily Owner Digest.
  * Summarizes today's net sales, gross profit (from stored cost snapshots),
- * utang collected, and low-stock items without any server or paid SMS.
+ * utang collected, low-stock items, and expiring/expired batches per unit.
  */
 object DailyOwnerDigestCalculator {
 
@@ -50,7 +63,8 @@ object DailyOwnerDigestCalculator {
         creditPayments: List<CreditPaymentEntity>,
         products: List<ProductEntity>,
         nowMs: Long = System.currentTimeMillis(),
-        timeZone: TimeZone = TimeZone.getDefault()
+        timeZone: TimeZone = TimeZone.getDefault(),
+        batches: List<BatchEntity> = emptyList()
     ): DailyDigestSummary {
         val startCal = Calendar.getInstance(timeZone).apply {
             timeInMillis = nowMs
@@ -84,6 +98,29 @@ object DailyOwnerDigestCalculator {
         val lowStockCount = products.count { it.stock <= it.minStock }
         val outOfStockCount = products.count { it.stock <= 0.0 }
 
+        val productsById = products.associateBy { it.id }
+        val expiringBatches = if (batches.isNotEmpty()) {
+            batches.mapNotNull { b ->
+                val exp = b.expiryDateEpochMs ?: return@mapNotNull null
+                if (b.quantity <= BatchManager.EPSILON) return@mapNotNull null
+                val prod = productsById[b.productId] ?: return@mapNotNull null
+                val days = PosCalculations.daysUntilExpiry(exp, nowMs)
+                if (days > 30) return@mapNotNull null
+                BatchExpiryDigestItem(
+                    batchId = b.id,
+                    productId = prod.id,
+                    productName = prod.name,
+                    unit = prod.unit,
+                    quantity = b.quantity,
+                    expiryDateEpochMs = exp,
+                    daysRemaining = days,
+                    isExpired = PosCalculations.isExpired(exp, nowMs)
+                )
+            }.sortedBy { it.expiryDateEpochMs }
+        } else {
+            emptyList()
+        }
+
         val dateFmt = SimpleDateFormat("EEE, MMM d", Locale.US).apply {
             this.timeZone = timeZone
         }
@@ -94,7 +131,8 @@ object DailyOwnerDigestCalculator {
             grossProfit = profitSummary.grossProfit,
             utangCollected = utangCollected,
             lowStockCount = lowStockCount,
-            outOfStockCount = outOfStockCount
+            outOfStockCount = outOfStockCount,
+            expiringBatches = expiringBatches
         )
     }
 
@@ -163,12 +201,21 @@ object DailyOwnerDigestCalculator {
         } else {
             "${summary.lowStockCount}"
         }
+        val expDateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
         return buildString {
             append("${summary.dateLabel} (${summary.salesCount})\n")
             append("${strings.digestSalesLabel}: $salesText\n")
             append("${strings.digestProfitLabel}: $profitText\n")
             append("${strings.digestUtangCollectedLabel}: $utangText\n")
             append("${strings.digestLowStockLabel}: $lowText")
+            if (summary.expiringBatches.isNotEmpty()) {
+                append("\n${strings.digestExpiryBatchesLabel}:")
+                summary.expiringBatches.take(6).forEach { b ->
+                    val statusTag = if (b.isExpired) strings.expired else "${b.daysRemaining}d"
+                    val dateStr = expDateFmt.format(Date(b.expiryDateEpochMs))
+                    append("\n• ${b.productName}: ${SmsHelper.formatQuantity(b.quantity)} ${b.unit} ($dateStr • $statusTag)")
+                }
+            }
         }
     }
 }

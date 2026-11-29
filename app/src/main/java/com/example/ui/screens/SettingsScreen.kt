@@ -31,6 +31,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -79,6 +80,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.local.BatchEntity
 import com.example.data.local.CreditPaymentEntity
 import com.example.data.local.LoyaltyMemberEntity
 import com.example.data.local.ProductEntity
@@ -123,6 +125,7 @@ fun SettingsScreen(
     sales: List<SaleEntity> = emptyList(),
     creditPayments: List<CreditPaymentEntity> = emptyList(),
     products: List<ProductEntity> = emptyList(),
+    batches: List<BatchEntity> = emptyList(),
     loyaltyMembers: List<LoyaltyMemberEntity> = emptyList(),
     onAdjustLoyaltyBalance: (String, Double) -> Unit = { _, _ -> }
 ) {
@@ -440,7 +443,7 @@ fun SettingsScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(staff.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                                     Text(
-                                        text = "${staff.role} • PIN: ${"•".repeat(staff.pin.length)}",
+                                        text = "${staff.role} • PIN: ••••",
                                         style = MaterialTheme.typography.bodySmall,
                                         fontFamily = JetBrainsMonoFontFamily,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -550,6 +553,7 @@ fun SettingsScreen(
                 sales = sales,
                 creditPayments = creditPayments,
                 products = products,
+                batches = batches,
                 onUpdateSettings = onUpdateSettings,
                 onShowMessage = onShowMessage
             )
@@ -565,6 +569,17 @@ fun SettingsScreen(
                 onUpdateSettings = onUpdateSettings,
                 onShowMessage = onShowMessage,
                 onAdjustLoyaltyBalance = onAdjustLoyaltyBalance
+            )
+        }
+
+        // 10. Manager Approval Rules (Admin PIN gates for sensitive cashier actions)
+        item {
+            ManagerApprovalSettingsCard(
+                settings = settings,
+                strings = strings,
+                isAdmin = isAdmin,
+                onUpdateSettings = onUpdateSettings,
+                onShowMessage = onShowMessage
             )
         }
     }
@@ -1309,5 +1324,231 @@ private fun QrWalletsSettingsCard(
         )
     }
 }
+
+@Composable
+private fun ManagerApprovalSettingsCard(
+    settings: StoreSettingsEntity,
+    strings: AppStrings,
+    isAdmin: Boolean,
+    onUpdateSettings: (StoreSettingsEntity) -> Unit,
+    onShowMessage: (String) -> Unit
+) {
+    var thresholdText by remember(settings.approvalDiscountThresholdPercent) {
+        val raw = settings.approvalDiscountThresholdPercent
+        val formatted = if (raw == raw.toLong().toDouble()) {
+            raw.toLong().toString()
+        } else {
+            String.format(Locale.US, "%.1f", raw)
+        }
+        mutableStateOf(formatted)
+    }
+    var cashOutLimitText by remember(settings.approvalCashOutLimit) {
+        val raw = settings.approvalCashOutLimit
+        val formatted = if (raw == raw.toLong().toDouble()) {
+            raw.toLong().toString()
+        } else {
+            String.format(Locale.US, "%.2f", raw)
+        }
+        mutableStateOf(formatted)
+    }
+
+    SettingsSectionCard(
+        title = strings.managerApprovalTitle,
+        icon = Icons.Default.AdminPanelSettings
+    ) {
+        Text(
+            text = strings.managerApprovalSubtitle,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        if (!isAdmin) {
+            val activeRules = buildList {
+                if (settings.requireApprovalRefund) add(strings.requireApprovalRefund)
+                if (settings.requireApprovalVoid) add(strings.requireApprovalVoid)
+                if (settings.requireApprovalDiscount) {
+                    add("${strings.requireApprovalDiscount} (> ${String.format(Locale.US, "%.0f", settings.approvalDiscountThresholdPercent)}%)")
+                }
+                if (settings.requireApprovalPriceOverride) add(strings.requireApprovalPriceOverride)
+                if (settings.requireApprovalProductDelete) add(strings.requireApprovalProductDelete)
+                if (settings.requireApprovalCashOut) {
+                    add("${strings.requireApprovalCashOut} (> ${SupportedLocales.formatMoney(settings.approvalCashOutLimit, settings.currencyCode)})")
+                }
+            }
+            Text(
+                text = if (activeRules.isEmpty()) "No manager approval rules active." else activeRules.joinToString(" • "),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+        } else {
+            ManagerApprovalSwitchRow(
+                label = strings.requireApprovalRefund,
+                checked = settings.requireApprovalRefund,
+                testTag = "switch_approval_refund",
+                onCheckedChange = { checked ->
+                    onUpdateSettings(settings.copy(requireApprovalRefund = checked))
+                }
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+            ManagerApprovalSwitchRow(
+                label = strings.requireApprovalVoid,
+                checked = settings.requireApprovalVoid,
+                testTag = "switch_approval_void",
+                onCheckedChange = { checked ->
+                    onUpdateSettings(settings.copy(requireApprovalVoid = checked))
+                }
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+            ManagerApprovalSwitchRow(
+                label = strings.requireApprovalDiscount,
+                checked = settings.requireApprovalDiscount,
+                testTag = "switch_approval_discount",
+                onCheckedChange = { checked ->
+                    onUpdateSettings(settings.copy(requireApprovalDiscount = checked))
+                }
+            )
+
+            if (settings.requireApprovalDiscount) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedTextField(
+                        value = thresholdText,
+                        onValueChange = { input ->
+                            val filtered = input.filter { it.isDigit() || it == '.' }
+                            thresholdText = filtered
+                        },
+                        label = { Text(strings.approvalDiscountThresholdLabel) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("input_approval_discount_threshold")
+                    )
+                    Button(
+                        onClick = {
+                            val parsed = thresholdText.toDoubleOrNull()?.coerceIn(0.0, 100.0)
+                            if (parsed == null) {
+                                onShowMessage("Enter a valid discount percentage (0-100)")
+                            } else {
+                                onUpdateSettings(settings.copy(approvalDiscountThresholdPercent = parsed))
+                                onShowMessage("Discount approval threshold saved (${String.format(Locale.US, "%.1f", parsed)}%)")
+                            }
+                        },
+                        modifier = Modifier
+                            .height(52.dp)
+                            .testTag("save_approval_discount_threshold_button")
+                    ) {
+                        Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Save")
+                    }
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+            ManagerApprovalSwitchRow(
+                label = strings.requireApprovalPriceOverride,
+                checked = settings.requireApprovalPriceOverride,
+                testTag = "switch_approval_price_override",
+                onCheckedChange = { checked ->
+                    onUpdateSettings(settings.copy(requireApprovalPriceOverride = checked))
+                }
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+            ManagerApprovalSwitchRow(
+                label = strings.requireApprovalProductDelete,
+                checked = settings.requireApprovalProductDelete,
+                testTag = "switch_approval_product_delete",
+                onCheckedChange = { checked ->
+                    onUpdateSettings(settings.copy(requireApprovalProductDelete = checked))
+                }
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+            ManagerApprovalSwitchRow(
+                label = strings.requireApprovalCashOut,
+                checked = settings.requireApprovalCashOut,
+                testTag = "switch_approval_cash_out",
+                onCheckedChange = { checked ->
+                    onUpdateSettings(settings.copy(requireApprovalCashOut = checked))
+                }
+            )
+
+            if (settings.requireApprovalCashOut) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedTextField(
+                        value = cashOutLimitText,
+                        onValueChange = { input ->
+                            cashOutLimitText = input.filter { it.isDigit() || it == '.' }
+                        },
+                        label = { Text("${strings.approvalCashOutLimitLabel} (${settings.currencyCode})") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("input_approval_cash_out_limit")
+                    )
+                    Button(
+                        onClick = {
+                            val parsed = cashOutLimitText.toDoubleOrNull()?.coerceAtLeast(0.0)
+                            if (parsed == null) {
+                                onShowMessage("Enter a valid Cash Out limit amount")
+                            } else {
+                                onUpdateSettings(settings.copy(approvalCashOutLimit = parsed))
+                                onShowMessage("Cash Out approval limit saved (${SupportedLocales.formatMoney(parsed, settings.currencyCode)})")
+                            }
+                        },
+                        modifier = Modifier
+                            .height(52.dp)
+                            .testTag("save_approval_cash_out_limit_button")
+                    ) {
+                        Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Save")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ManagerApprovalSwitchRow(
+    label: String,
+    checked: Boolean,
+    testTag: String,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp)
+        )
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.testTag(testTag)
+        )
+    }
+}
+
 
 

@@ -248,6 +248,12 @@ object EscPosPrinter {
         out.write("CASH DRAWER RECONCILIATION\n".toByteArray(Charsets.UTF_8))
         out.write(CMD_BOLD_OFF)
         out.write(twoCol("Opening Cash:", money(summary.openingCash), width).toByteArray(Charsets.UTF_8))
+        if (summary.cashInTotal > 0.005 || summary.cashMovements.isNotEmpty()) {
+            out.write(twoCol("Cash In:", "+${money(summary.cashInTotal)}", width).toByteArray(Charsets.UTF_8))
+        }
+        if (summary.cashOutTotal > 0.005 || summary.cashMovements.isNotEmpty()) {
+            out.write(twoCol("Cash Out:", "-${money(summary.cashOutTotal)}", width).toByteArray(Charsets.UTF_8))
+        }
         out.write(twoCol("Expected Cash:", money(summary.expectedCash), width).toByteArray(Charsets.UTF_8))
         summary.countedCash?.let { counted ->
             out.write(twoCol("Counted Cash:", money(counted), width).toByteArray(Charsets.UTF_8))
@@ -261,6 +267,26 @@ object EscPosPrinter {
             out.write(CMD_BOLD_ON)
             out.write(twoCol("Variance:", "$tag${money(v)}", width).toByteArray(Charsets.UTF_8))
             out.write(CMD_BOLD_OFF)
+        }
+        if (summary.cashMovements.isNotEmpty()) {
+            val timeFmt = SimpleDateFormat("HH:mm", Locale.US)
+            out.write(divider.toByteArray(Charsets.UTF_8))
+            out.write(CMD_BOLD_ON)
+            out.write("CASH MOVEMENTS (${summary.cashMovements.size})\n".toByteArray(Charsets.UTF_8))
+            out.write(CMD_BOLD_OFF)
+            summary.cashMovements.forEach { mov ->
+                val isIn = mov.type == com.example.data.model.CashMovementType.CASH_IN.name
+                val sign = if (isIn) "+" else "-"
+                val tag = if (isIn) "IN" else "OUT"
+                val headerLeft = "${timeFmt.format(Date(mov.timestampMs))} $tag (${mov.staffName.take(10)})"
+                out.write(twoCol(headerLeft, "$sign${money(mov.amount)}", width).toByteArray(Charsets.UTF_8))
+                val reasonLine = "  ${mov.reason.take(width - 2)}\n"
+                out.write(reasonLine.toByteArray(Charsets.UTF_8))
+                mov.approverName?.takeIf { it.isNotBlank() }?.let { approver ->
+                    val apprLine = "  Approved by ${approver.take((width - 14).coerceAtLeast(8))}\n"
+                    out.write(apprLine.toByteArray(Charsets.UTF_8))
+                }
+            }
         }
         if (!summary.notes.isNullOrBlank()) {
             out.write(divider.toByteArray(Charsets.UTF_8))

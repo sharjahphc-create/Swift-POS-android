@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.Icons
@@ -556,7 +557,9 @@ private fun RefundDialog(
     val items = remember(sale.itemsJson) { sale.parsedItems }
     val refundMap = remember {
         mutableStateMapOf<String, Double>().apply {
-            items.forEach { put(it.productId, 0.0) }
+            items.forEachIndexed { index, item ->
+                put(PosCalculations.refundLineKey(item.productId, index), 0.0)
+            }
         }
     }
     val refundTotal = PosCalculations.calculateRefundAmount(items, refundMap.toMap(), sale.vatRate)
@@ -567,13 +570,15 @@ private fun RefundDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "Select quantities to refund (stock will be automatically restored):",
+                    "Select quantities to refund (stock will be automatically restored to original batches):",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 TextButton(
                     onClick = {
-                        items.forEach { refundMap[it.productId] = it.remainingRefundableQty }
+                        items.forEachIndexed { index, item ->
+                            refundMap[PosCalculations.refundLineKey(item.productId, index)] = item.remainingRefundableQty
+                        }
                     }
                 ) { Text("Select All (Full Refund)") }
 
@@ -583,9 +588,14 @@ private fun RefundDialog(
                         .heightIn(max = 260.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(items, key = { it.productId }) { item ->
+                    itemsIndexed(
+                        items = items,
+                        key = { index, item -> PosCalculations.refundLineKey(item.productId, index) }
+                    ) { index, item ->
+                        val lineKey = PosCalculations.refundLineKey(item.productId, index)
                         val maxQty = item.remainingRefundableQty
-                        val currentQty = refundMap[item.productId] ?: 0.0
+                        val currentQty = refundMap[lineKey] ?: 0.0
+                        val hasDuplicateProduct = items.count { it.productId == item.productId } > 1
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
@@ -600,15 +610,21 @@ private fun RefundDialog(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(item.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    val priceSuffix = if (hasDuplicateProduct) {
+                                        val effectiveUnit = if (item.quantity > 0.0) item.lineNet / item.quantity else item.unitPrice
+                                        " • ${SupportedLocales.formatMoney(effectiveUnit, currencyCode)}/${item.unit}"
+                                    } else {
+                                        ""
+                                    }
                                     Text(
-                                        "Max refundable: ${SmsHelper.formatQuantity(maxQty)} ${item.unit}",
+                                        "Max refundable: ${SmsHelper.formatQuantity(maxQty)} ${item.unit}$priceSuffix",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     IconButton(
-                                        onClick = { refundMap[item.productId] = (currentQty - 1.0).coerceAtLeast(0.0) },
+                                        onClick = { refundMap[lineKey] = (currentQty - 1.0).coerceAtLeast(0.0) },
                                         enabled = currentQty > 0.0
                                     ) { Icon(Icons.Default.Remove, contentDescription = "Less") }
                                     Text(
@@ -617,7 +633,7 @@ private fun RefundDialog(
                                         fontWeight = FontWeight.Bold
                                     )
                                     IconButton(
-                                        onClick = { refundMap[item.productId] = (currentQty + 1.0).coerceAtMost(maxQty) },
+                                        onClick = { refundMap[lineKey] = (currentQty + 1.0).coerceAtMost(maxQty) },
                                         enabled = currentQty < maxQty
                                     ) { Icon(Icons.Default.Add, contentDescription = "More") }
                                 }

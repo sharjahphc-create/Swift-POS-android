@@ -339,7 +339,7 @@ class ShiftAndAuditTest {
         assertTrue(logs.any { it.actionType == AuditActionType.VOID.name && it.cashierName == "Cashier Ana" })
 
         val (auditHeaders, auditRows) = ExportHelper.auditLogTableData(logs, "PHP")
-        assertEquals(6, auditHeaders.size)
+        assertEquals(7, auditHeaders.size)
         assertEquals(logs.size, auditRows.size)
     }
 

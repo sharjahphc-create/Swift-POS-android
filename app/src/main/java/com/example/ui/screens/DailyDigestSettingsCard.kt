@@ -43,6 +43,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.data.local.BatchEntity
 import com.example.data.local.CreditPaymentEntity
 import com.example.data.local.ProductEntity
 import com.example.data.local.SaleEntity
@@ -55,6 +56,10 @@ import com.example.ui.theme.SuccessGreen
 import com.example.ui.theme.WarningAmber
 import com.example.util.DailyDigestScheduler
 import com.example.util.DailyOwnerDigestCalculator
+import com.example.util.SmsHelper
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private enum class PendingNotificationAction {
     NONE,
@@ -71,17 +76,19 @@ internal fun DailyDigestSettingsCard(
     sales: List<SaleEntity>,
     creditPayments: List<CreditPaymentEntity>,
     products: List<ProductEntity>,
+    batches: List<BatchEntity> = emptyList(),
     onUpdateSettings: (StoreSettingsEntity) -> Unit,
     onShowMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
     var pendingAction by remember { mutableStateOf(PendingNotificationAction.NONE) }
 
-    val todaySummary = remember(sales, creditPayments, products) {
+    val todaySummary = remember(sales, creditPayments, products, batches) {
         DailyOwnerDigestCalculator.computeForDay(
             sales = sales,
             creditPayments = creditPayments,
-            products = products
+            products = products,
+            batches = batches
         )
     }
 
@@ -321,6 +328,24 @@ internal fun DailyDigestSettingsCard(
                     },
                     valueColor = if (todaySummary.lowStockCount > 0) WarningAmber else SuccessGreen
                 )
+                if (todaySummary.expiringBatches.isNotEmpty()) {
+                    val dateFmt = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                    Text(
+                        text = "${strings.digestExpiryBatchesLabel} (${todaySummary.expiringBatches.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = if (todaySummary.expiringBatches.any { it.isExpired }) DangerRed else WarningAmber
+                    )
+                    todaySummary.expiringBatches.take(4).forEach { b ->
+                        val statusStr = if (b.isExpired) "EXPIRED" else dateFmt.format(Date(b.expiryDateEpochMs))
+                        DigestMetricRow(
+                            label = "${b.productName} ($statusStr)",
+                            value = "${SmsHelper.formatQuantity(b.quantity)} ${b.unit}",
+                            valueColor = if (b.isExpired) DangerRed else WarningAmber
+                        )
+                    }
+                }
             }
         }
 

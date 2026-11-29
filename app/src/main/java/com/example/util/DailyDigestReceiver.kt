@@ -29,10 +29,12 @@ class DailyDigestReceiver : BroadcastReceiver() {
                     val sales = dao.getAllSalesOnce()
                     val creditPayments = dao.getAllCreditPaymentsOnce()
                     val products = dao.getAllProductsOnce()
+                    val batches = dao.getAllBatchesOnce()
                     val summary = DailyOwnerDigestCalculator.computeForDay(
                         sales = sales,
                         creditPayments = creditPayments,
-                        products = products
+                        products = products,
+                        batches = batches
                     )
                     val strings = Translations.forCode(settings.languageCode)
                     DailyDigestScheduler.postDigestNotificationNow(

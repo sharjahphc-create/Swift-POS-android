@@ -18,6 +18,7 @@ import android.print.PrintDocumentInfo
 import android.print.PrintManager
 import androidx.core.content.FileProvider
 import com.example.data.local.AuditLogEntity
+import com.example.data.local.ExpenseEntity
 import com.example.data.local.ProductEntity
 import com.example.data.local.SaleEntity
 import com.example.data.local.StoreSettingsEntity
@@ -516,6 +517,8 @@ object ExportHelper {
             add(listOf("Utang Card Collected", money(summary.utangCardCollected)))
             add(listOf("Cash Refunds", money(summary.cashRefunds)))
             add(listOf("Opening Cash", money(summary.openingCash)))
+            add(listOf("Cash In", money(summary.cashInTotal)))
+            add(listOf("Cash Out", money(summary.cashOutTotal)))
             add(listOf("Expected Cash", money(summary.expectedCash)))
             summary.countedCash?.let { add(listOf("Counted Cash", money(it))) }
             summary.variance?.let { v ->
@@ -525,6 +528,16 @@ object ExportHelper {
                     else -> "EXACT (${money(0.0)})"
                 }
                 add(listOf("Cash Variance", label))
+            }
+            summary.cashMovements.forEachIndexed { idx, mov ->
+                val sign = if (mov.type == com.example.data.model.CashMovementType.CASH_IN.name) "+" else "-"
+                val timeStr = dateTimeFmt.format(Date(mov.timestampMs))
+                add(
+                    listOf(
+                        "Movement #${idx + 1} (${mov.type})",
+                        "$sign${money(mov.amount)} | ${mov.reason} | ${mov.staffName} | $timeStr"
+                    )
+                )
             }
             if (!summary.notes.isNullOrBlank()) {
                 add(listOf("Notes", summary.notes))
@@ -537,7 +550,7 @@ object ExportHelper {
         logs: List<AuditLogEntity>,
         currencyCode: String
     ): Pair<List<String>, List<List<String>>> {
-        val headers = listOf("Timestamp", "Action", "Cashier", "Summary", "Details", "Delta")
+        val headers = listOf("Timestamp", "Action", "Staff", "Approver", "Summary", "Details", "Delta")
         val rows = logs.map { log ->
             val deltaStr = log.amountDelta?.let {
                 val sign = if (it > 0) "+" else ""
@@ -547,6 +560,7 @@ object ExportHelper {
                 dateTimeFmt.format(Date(log.timestampMs)),
                 log.actionType,
                 log.cashierName,
+                log.approverName ?: "-",
                 log.summary,
                 log.details,
                 deltaStr
@@ -834,6 +848,8 @@ object ExportHelper {
             add("Cash Refunds" to "-${money(summary.cashRefunds)}")
             add("---" to "---")
             add("Opening Cash" to money(summary.openingCash))
+            add("Cash In" to "+${money(summary.cashInTotal)}")
+            add("Cash Out" to "-${money(summary.cashOutTotal)}")
             add("Expected Cash" to money(summary.expectedCash))
             summary.countedCash?.let { add("Counted Cash" to money(it)) }
             summary.variance?.let { v ->
@@ -843,6 +859,18 @@ object ExportHelper {
                     else -> "EXACT "
                 }
                 add("VARIANCE" to "$tag${money(v)}")
+            }
+            if (summary.cashMovements.isNotEmpty()) {
+                val timeOnlyFmt = SimpleDateFormat("HH:mm", Locale.US)
+                add("---" to "---")
+                add("CASH MOVEMENTS" to "${summary.cashMovements.size} item(s)")
+                summary.cashMovements.forEach { mov ->
+                    val isIn = mov.type == com.example.data.model.CashMovementType.CASH_IN.name
+                    val sign = if (isIn) "+" else "-"
+                    val tag = if (isIn) "IN" else "OUT"
+                    val desc = "${timeOnlyFmt.format(Date(mov.timestampMs))} $tag ${mov.reason.take(18)} (${mov.staffName.take(8)})"
+                    add(desc to "$sign${money(mov.amount)}")
+                }
             }
         }
 
@@ -985,5 +1013,35 @@ object ExportHelper {
             }
         }
         printManager.print("SwiftPOS Z-Report ${summary.shiftId}", adapter, PrintAttributes.Builder().build())
+    }
+
+    fun expensesTableData(
+        expenses: List<ExpenseEntity>,
+        currencyCode: String
+    ): Pair<List<String>, List<List<String>>> {
+        val headers = listOf(
+            "Date",
+            "Category",
+            "Amount ($currencyCode)",
+            "Paid By",
+            "Recurring",
+            "Note"
+        )
+        val rows = expenses.map { exp ->
+            val recurringLabel = when {
+                exp.isRecurringMonthly -> "Monthly Template"
+                exp.recurringParentId != null -> "Auto Monthly"
+                else -> "One-time"
+            }
+            listOf(
+                dateFmt.format(Date(exp.dateEpochMs)),
+                exp.category,
+                String.format(Locale.US, "%.2f", exp.amount),
+                exp.paidBy,
+                recurringLabel,
+                exp.note
+            )
+        }
+        return headers to rows
     }
 }

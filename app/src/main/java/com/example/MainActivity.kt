@@ -85,11 +85,14 @@ import com.example.ui.screens.AuditLogScreen
 import com.example.ui.screens.CameraBarcodeScannerDialog
 import com.example.ui.screens.CheckoutDialog
 import com.example.ui.screens.CustomerLedgerScreen
+import com.example.ui.screens.ExpensesScreen
 import com.example.ui.screens.ExpiryAlertsDialog
 import com.example.ui.screens.ExpiryWarningBanner
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.InventoryScreen
+import com.example.ui.screens.ManagerApprovalDialog
 import com.example.ui.screens.PinLockScreen
+import com.example.ui.screens.ReceiveStockScreen
 import com.example.ui.screens.RegisterScreen
 import com.example.ui.screens.ReportsScreen
 import com.example.ui.screens.RestockListScreen
@@ -132,6 +135,7 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
     val currentStaff by viewModel.currentStaff.collectAsStateWithLifecycle()
     val staffList by viewModel.staffList.collectAsStateWithLifecycle()
     val products by viewModel.products.collectAsStateWithLifecycle()
+    val batches by viewModel.batches.collectAsStateWithLifecycle()
     val stockLogs by viewModel.stockLogs.collectAsStateWithLifecycle()
     val sales by viewModel.sales.collectAsStateWithLifecycle()
     val heldOrders by viewModel.heldOrders.collectAsStateWithLifecycle()
@@ -146,9 +150,18 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
     val customerLedgerAccounts by viewModel.customerLedgerAccounts.collectAsStateWithLifecycle()
     val shifts by viewModel.shifts.collectAsStateWithLifecycle()
     val activeOpenShift by viewModel.activeOpenShift.collectAsStateWithLifecycle()
+    val cashMovements by viewModel.cashMovements.collectAsStateWithLifecycle()
     val auditLogs by viewModel.auditLogs.collectAsStateWithLifecycle()
     val loyaltyMembers by viewModel.loyaltyMembers.collectAsStateWithLifecycle()
+    val expenses by viewModel.expenses.collectAsStateWithLifecycle()
+    val suppliers by viewModel.suppliers.collectAsStateWithLifecycle()
+    val purchases by viewModel.purchases.collectAsStateWithLifecycle()
+    val supplierPayments by viewModel.supplierPayments.collectAsStateWithLifecycle()
+    val supplierPayableSummaries by viewModel.supplierPayableSummaries.collectAsStateWithLifecycle()
     val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
+    val loginLockoutState by viewModel.loginLockoutState.collectAsStateWithLifecycle()
+    val pendingPinChangeStaff by viewModel.pendingPinChangeStaff.collectAsStateWithLifecycle()
+    val pendingManagerApproval by viewModel.pendingManagerApproval.collectAsStateWithLifecycle()
 
     val strings = remember(settings.languageCode) { Translations.forCode(settings.languageCode) }
     val layoutDirection = remember(settings.languageCode) { SupportedLocales.layoutDirectionFor(settings.languageCode) }
@@ -160,6 +173,8 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
     var showAuditLog by remember { mutableStateOf(false) }
     var showAskStore by remember { mutableStateOf(false) }
     var showRestockList by remember { mutableStateOf(false) }
+    var showExpenses by remember { mutableStateOf(false) }
+    var showReceiveStock by remember { mutableStateOf(false) }
     val urgentRestockCount = remember(products, sales) {
         SmartRestockEngine.computeRestockReport(products, sales).urgentCount
     }
@@ -290,7 +305,7 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
     }
 
     // Hardware Back handling across tabs & double-back to exit at root
-    BackHandler(enabled = currentStaff != null && !showCustomerLedger && !showShiftDrawer && !showAuditLog && !showAskStore && !showRestockList) {
+    BackHandler(enabled = currentStaff != null && !showCustomerLedger && !showShiftDrawer && !showAuditLog && !showAskStore && !showRestockList && !showExpenses && !showReceiveStock) {
         when {
             activeZReport != null -> activeZReport = null
             showCheckoutDialog -> showCheckoutDialog = false
@@ -332,7 +347,15 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                         strings = strings,
                         syncStatus = syncStatus,
                         isDriveConnecting = isDriveConnecting,
-                        onLoginPin = { pin, cb -> viewModel.loginWithPin(pin, cb) },
+                        staffList = staffList,
+                        lockoutState = loginLockoutState,
+                        pendingPinChangeStaff = pendingPinChangeStaff,
+                        onLoginStaffPin = { staffId, pin, cb -> viewModel.loginWithStaffPin(staffId, pin, cb) },
+                        onRefreshLockout = { viewModel.refreshLoginLockout() },
+                        onCompleteForcedPinChange = { staffId, newPin, confirmPin, cb ->
+                            viewModel.completeForcedPinChange(staffId, newPin, confirmPin, cb)
+                        },
+                        onCancelForcedPinChange = { viewModel.cancelForcedPinChange() },
                         onChangeLanguage = { code -> viewModel.updateSettings(settings.copy(languageCode = code)) },
                         onToggleTheme = {
                             val next = if (settings.darkThemeMode == "DARK") "LIGHT" else "DARK"
@@ -398,6 +421,8 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                                 showShiftDrawer = false
                                                 showAuditLog = false
                                                 showRestockList = false
+                                                showExpenses = false
+                                                showReceiveStock = false
                                                 showAskStore = true
                                             },
                                             modifier = Modifier.testTag("header_ask_store_button")
@@ -417,6 +442,8 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                             showAuditLog = false
                                             showAskStore = false
                                             showRestockList = false
+                                            showExpenses = false
+                                            showReceiveStock = false
                                             showShiftDrawer = true
                                         },
                                         modifier = Modifier.padding(end = 4.dp)
@@ -430,6 +457,8 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                             showAuditLog = false
                                             showAskStore = false
                                             showRestockList = false
+                                            showExpenses = false
+                                            showReceiveStock = false
                                             activeTab = MainTab.SETTINGS
                                         }
                                     )
@@ -467,13 +496,15 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                 NavigationBar {
                                     navItems.forEach { item ->
                                         NavigationBarItem(
-                                            selected = !showCustomerLedger && !showShiftDrawer && !showAuditLog && !showAskStore && !showRestockList && activeTab == item.tab,
+                                            selected = !showCustomerLedger && !showShiftDrawer && !showAuditLog && !showAskStore && !showRestockList && !showExpenses && !showReceiveStock && activeTab == item.tab,
                                             onClick = {
                                                 showCustomerLedger = false
                                                 showShiftDrawer = false
                                                 showAuditLog = false
                                                 showAskStore = false
                                                 showRestockList = false
+                                                showExpenses = false
+                                                showReceiveStock = false
                                                 activeTab = item.tab
                                             },
                                             icon = { Icon(item.icon, contentDescription = item.label) },
@@ -500,13 +531,15 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                 NavigationRail {
                                     navItems.forEach { item ->
                                         NavigationRailItem(
-                                            selected = !showCustomerLedger && !showShiftDrawer && !showAuditLog && !showAskStore && !showRestockList && activeTab == item.tab,
+                                            selected = !showCustomerLedger && !showShiftDrawer && !showAuditLog && !showAskStore && !showRestockList && !showExpenses && !showReceiveStock && activeTab == item.tab,
                                             onClick = {
                                                 showCustomerLedger = false
                                                 showShiftDrawer = false
                                                 showAuditLog = false
                                                 showAskStore = false
                                                 showRestockList = false
+                                                showExpenses = false
+                                                showReceiveStock = false
                                                 activeTab = item.tab
                                             },
                                             icon = { Icon(item.icon, contentDescription = item.label) },
@@ -527,7 +560,40 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                 }
 
                                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                                    if (showRestockList) {
+                                    if (showReceiveStock) {
+                                        ReceiveStockScreen(
+                                            staffRole = staff.staffRole,
+                                            products = products,
+                                            suppliers = suppliers,
+                                            purchases = purchases,
+                                            supplierPayments = supplierPayments,
+                                            supplierPayableSummaries = supplierPayableSummaries,
+                                            settings = settings,
+                                            strings = strings,
+                                            onBack = { showReceiveStock = false },
+                                            onSaveSupplier = { sup, cb -> viewModel.saveSupplier(sup, cb) },
+                                            onRecordPurchase = { supId, inv, items, paid, dateMs, notes, cb ->
+                                                viewModel.recordPurchase(supId, inv, items, paid, dateMs, notes, cb)
+                                            },
+                                            onRecordSupplierPayment = { supId, amt, method, purId, notes, cb ->
+                                                viewModel.recordSupplierPayment(supId, amt, method, purId, notes, cb)
+                                            },
+                                            onStatusMessage = { msg, warn -> viewModel.emitMessage(msg, isWarning = warn) }
+                                        )
+                                    } else if (showExpenses) {
+                                        LaunchedEffect(Unit) {
+                                            viewModel.refreshRecurringExpenses()
+                                        }
+                                        ExpensesScreen(
+                                            staffRole = staff.staffRole,
+                                            expenses = expenses,
+                                            settings = settings,
+                                            strings = strings,
+                                            onBack = { showExpenses = false },
+                                            onSaveExpense = { viewModel.saveExpense(it) },
+                                            onDeleteExpense = { viewModel.deleteExpense(it) }
+                                        )
+                                    } else if (showRestockList) {
                                         RestockListScreen(
                                             products = products,
                                             sales = sales,
@@ -535,8 +601,8 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                             strings = strings,
                                             isAdmin = staff.staffRole == StaffRole.ADMIN,
                                             onBack = { showRestockList = false },
-                                            onApplyRestock = { prodId, qty, reason ->
-                                                viewModel.adjustStock(prodId, qty, reason)
+                                            onApplyRestock = { prodId, qty, reason, expiryMs ->
+                                                viewModel.adjustStock(prodId, qty, reason, expiryMs)
                                             },
                                             onStatusMessage = { viewModel.emitMessage(it) }
                                         )
@@ -576,7 +642,11 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                                 viewModel.closeActiveShift(countedCash, notes, onClosed)
                                             },
                                             onViewZReport = { summary -> activeZReport = summary },
-                                            onOpenAuditLog = { showAuditLog = true }
+                                            onOpenAuditLog = { showAuditLog = true },
+                                            cashMovements = cashMovements,
+                                            onRecordCashMovement = { type, amt, reason ->
+                                                viewModel.recordCashMovement(type, amt, reason)
+                                            }
                                         )
                                     } else if (showCustomerLedger) {
                                         CustomerLedgerScreen(
@@ -640,6 +710,7 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
 
                                         MainTab.INVENTORY -> InventoryScreen(
                                             products = products,
+                                            batches = batches,
                                             stockLogs = stockLogs,
                                             settings = settings,
                                             strings = strings,
@@ -647,9 +718,11 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                             urgentRestockCount = urgentRestockCount,
                                             onSaveProduct = { viewModel.saveProduct(it) },
                                             onDeleteProduct = { viewModel.deleteProduct(it) },
-                                            onAdjustStock = { id, d, r -> viewModel.adjustStock(id, d, r) },
+                                            onAdjustStock = { id, d, r, exp -> viewModel.adjustStock(id, d, r, exp) },
+                                            onWriteOffExpired = { prodId -> viewModel.writeOffExpiredStock(prodId) },
                                             onImportProducts = { viewModel.importProducts(it) },
                                             onOpenRestockList = { showRestockList = true },
+                                            onOpenReceiveStock = { showReceiveStock = true },
                                             onApplyExpiryMarkdown = { prodId, pct ->
                                                 viewModel.applyExpiryPriceMarkdown(prodId, pct)
                                             },
@@ -698,6 +771,7 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                             computeCreditCustomers = { list, unpaid ->
                                                 viewModel.computeCreditCustomerSummaries(list, unpaid)
                                             },
+                                            expenses = expenses,
                                             onOpenCustomerLedger = { key ->
                                                 selectedLedgerCustomerKey = key
                                                 showCustomerLedger = true
@@ -713,6 +787,12 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                             },
                                             onOpenRestockList = {
                                                 showRestockList = true
+                                            },
+                                            onOpenExpenses = {
+                                                showExpenses = true
+                                            },
+                                            onOpenReceiveStock = {
+                                                showReceiveStock = true
                                             }
                                         )
 
@@ -734,6 +814,7 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                             sales = sales,
                                             creditPayments = creditPayments,
                                             products = products,
+                                            batches = batches,
                                             loyaltyMembers = loyaltyMembers,
                                             onAdjustLoyaltyBalance = { phoneKey, delta ->
                                                 viewModel.adjustLoyaltyMemberBalance(phoneKey, delta)
@@ -852,6 +933,10 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                 activeTab = MainTab.REGISTER
                             }
                         },
+                        onWriteOffExpired = {
+                            viewModel.writeOffExpiredStock(null)
+                            showExpiryDialog = false
+                        },
                         onDismiss = { showExpiryDialog = false }
                     )
                 }
@@ -863,6 +948,22 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                         strings = strings,
                         onDismiss = { activeZReport = null },
                         onStatusMessage = { viewModel.emitMessage(it) }
+                    )
+                }
+
+                pendingManagerApproval?.let { pending ->
+                    ManagerApprovalDialog(
+                        pending = pending,
+                        adminStaffList = remember(staffList) {
+                            staffList.filter { it.staffRole == StaffRole.ADMIN }
+                        },
+                        lockoutState = loginLockoutState,
+                        strings = strings,
+                        onRefreshLockout = { viewModel.refreshLoginLockout() },
+                        onSubmitPin = { pin, preferredAdminId, onResult ->
+                            viewModel.submitManagerApprovalPin(pin, preferredAdminId, onResult)
+                        },
+                        onCancel = { viewModel.cancelManagerApproval() }
                     )
                 }
             }

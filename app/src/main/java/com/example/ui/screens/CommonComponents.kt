@@ -207,9 +207,11 @@ fun ExpiryAlertsDialog(
     isAdmin: Boolean = false,
     onApplyPriceMarkdown: ((productId: String, discountPercent: Double) -> Unit)? = null,
     onAddToCartWithDiscount: ((productId: String, discountPercent: Double) -> Unit)? = null,
+    onWriteOffExpired: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+    val hasExpired = alerts.any { it.isExpired }
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = {
@@ -239,7 +241,10 @@ fun ExpiryAlertsDialog(
                         .heightIn(max = 380.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(alerts, key = { it.productId }) { item ->
+                    items(
+                        items = alerts,
+                        key = { it.batchId ?: "${it.productId}_${it.expiryDateEpochMs}" }
+                    ) { item ->
                         val badgeColor = if (item.isExpired) DangerRed else WarningAmber
                         val statusText = if (item.isExpired) {
                             "EXPIRED (${-item.daysRemaining}d ago)"
@@ -363,6 +368,18 @@ fun ExpiryAlertsDialog(
             TextButton(onClick = onDismiss) {
                 Text("Close")
             }
+        },
+        dismissButton = if (hasExpired && onWriteOffExpired != null) {
+            {
+                TextButton(
+                    onClick = onWriteOffExpired,
+                    modifier = Modifier.testTag("expiry_dialog_write_off_button")
+                ) {
+                    Text(strings.writeOffExpiredStock, color = DangerRed, fontWeight = FontWeight.Bold)
+                }
+            }
+        } else {
+            null
         }
     )
 }

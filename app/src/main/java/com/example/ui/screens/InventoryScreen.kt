@@ -86,6 +86,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.ui.graphics.Color
+import com.example.data.local.BatchEntity
 import com.example.data.local.ProductEntity
 import com.example.data.local.StockLogEntity
 import com.example.data.local.StoreSettingsEntity
@@ -101,6 +104,7 @@ import com.example.ui.theme.InfoBlue
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.SuccessGreen
 import com.example.ui.theme.WarningAmber
+import com.example.util.BatchManager
 import com.example.util.ExportHelper
 import com.example.util.QrImageCodec
 import com.example.util.SmsHelper
@@ -117,6 +121,7 @@ private enum class InventoryFilter { ALL, LOW_STOCK, EXPIRING_30D }
 @Composable
 fun InventoryScreen(
     products: List<ProductEntity>,
+    batches: List<BatchEntity> = emptyList(),
     stockLogs: List<StockLogEntity>,
     settings: StoreSettingsEntity,
     strings: AppStrings,
@@ -124,9 +129,11 @@ fun InventoryScreen(
     urgentRestockCount: Int = 0,
     onSaveProduct: (ProductEntity) -> Unit,
     onDeleteProduct: (ProductEntity) -> Unit,
-    onAdjustStock: (String, Double, String) -> Unit,
+    onAdjustStock: (String, Double, String, Long?) -> Unit,
+    onWriteOffExpired: (String?) -> Unit = {},
     onImportProducts: (List<ProductEntity>) -> Unit,
     onOpenRestockList: () -> Unit = {},
+    onOpenReceiveStock: () -> Unit = {},
     onApplyExpiryMarkdown: (productId: String, discountPercent: Double) -> Unit = { _, _ -> },
     pendingNewProductBarcode: String? = null,
     onClearPendingBarcode: () -> Unit = {},
@@ -142,6 +149,8 @@ fun InventoryScreen(
     var adjustingProduct by remember { mutableStateOf<ProductEntity?>(null) }
     var showLogsDialog by remember { mutableStateOf(false) }
     var confirmingDelete by remember { mutableStateOf<ProductEntity?>(null) }
+    var confirmingWriteOffProduct by remember { mutableStateOf<ProductEntity?>(null) }
+    var showWriteOffAllConfirm by remember { mutableStateOf(false) }
 
     LaunchedEffect(pendingNewProductBarcode) {
         if (!pendingNewProductBarcode.isNullOrBlank()) {
@@ -167,7 +176,25 @@ fun InventoryScreen(
     }
 
     val now = System.currentTimeMillis()
-    val filtered = remember(products, searchQuery, filter) {
+    val batchesByProduct = remember(batches) { batches.groupBy { it.productId } }
+    val expiredBatches = remember(batches, now) {
+        batches.filter {
+            it.expiryDateEpochMs != null &&
+                PosCalculations.isExpired(it.expiryDateEpochMs, now) &&
+                it.quantity > BatchManager.EPSILON
+        }
+    }
+
+    fun hasExpiringBatch(product: ProductEntity): Boolean {
+        val active = BatchManager.activeBatchesFefo(batchesByProduct[product.id].orEmpty())
+        return if (active.isNotEmpty()) {
+            active.any { PosCalculations.isExpiringWithin30Days(it.expiryDateEpochMs, now) }
+        } else {
+            PosCalculations.isExpiringWithin30Days(product.expiryDateEpochMs, now)
+        }
+    }
+
+    val filtered = remember(products, batchesByProduct, searchQuery, filter) {
         val q = searchQuery.trim().lowercase(Locale.US)
         products.filter { p ->
             val qMatch = q.isEmpty() ||
@@ -178,7 +205,7 @@ fun InventoryScreen(
             val fMatch = when (filter) {
                 InventoryFilter.ALL -> true
                 InventoryFilter.LOW_STOCK -> p.stock <= p.minStock
-                InventoryFilter.EXPIRING_30D -> PosCalculations.isExpiringWithin30Days(p.expiryDateEpochMs, now)
+                InventoryFilter.EXPIRING_30D -> hasExpiringBatch(p)
             }
             qMatch && fMatch
         }
@@ -259,7 +286,7 @@ fun InventoryScreen(
                 selected = filter == InventoryFilter.EXPIRING_30D,
                 onClick = { filter = InventoryFilter.EXPIRING_30D },
                 label = {
-                    val count = products.count { PosCalculations.isExpiringWithin30Days(it.expiryDateEpochMs, now) }
+                    val count = products.count { hasExpiringBatch(it) }
                     Text("${strings.expiringSoon} ($count)")
                 },
                 modifier = Modifier.testTag("inventory_expiring_filter")
@@ -272,6 +299,46 @@ fun InventoryScreen(
             verticalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
+            if (expiredBatches.isNotEmpty()) {
+                OutlinedButton(
+                    onClick = { showWriteOffAllConfirm = true },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.testTag("inventory_write_off_expired_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DeleteOutline,
+                        contentDescription = null,
+                        tint = DangerRed,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "${strings.writeOffExpiredStock} (${expiredBatches.size})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = DangerRed
+                    )
+                }
+            }
+            if (isAdmin) {
+                OutlinedButton(
+                    onClick = onOpenReceiveStock,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.testTag("inventory_receive_stock_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.LocalShipping,
+                        contentDescription = null,
+                        tint = SuccessGreen,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = strings.receiveStockTitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SuccessGreen
+                    )
+                }
+            }
             OutlinedButton(
                 onClick = onOpenRestockList,
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
@@ -372,18 +439,25 @@ fun InventoryScreen(
                 contentPadding = PaddingValues(bottom = 20.dp)
             ) {
                 items(filtered, key = { it.id }) { product ->
-                    val suggestion = remember(product, settings) {
-                        ExpiryMarkdownEngine.suggestMarkdown(product, settings, now)
+                    val productBatches = batchesByProduct[product.id].orEmpty()
+                    val suggestion = remember(product, productBatches, settings) {
+                        if (productBatches.isNotEmpty()) {
+                            ExpiryMarkdownEngine.bestMarkdownForBatches(product, productBatches, settings, now)
+                        } else {
+                            ExpiryMarkdownEngine.suggestMarkdown(product, settings, now)
+                        }
                     }
                     InventoryProductCard(
                         product = product,
-                        currencyCode = settings.currencyCode,
+                        productBatches = productBatches,
+                        settings = settings,
                         strings = strings,
                         isAdmin = isAdmin,
                         markdownSuggestion = suggestion,
                         onAdjust = { adjustingProduct = product },
                         onEdit = { editingProduct = product },
                         onDelete = { confirmingDelete = product },
+                        onWriteOffExpired = { confirmingWriteOffProduct = product },
                         onApplyMarkdown = { pct -> onApplyExpiryMarkdown(product.id, pct) }
                     )
                 }
@@ -455,9 +529,10 @@ fun InventoryScreen(
     adjustingProduct?.let { prod ->
         StockAdjustmentDialog(
             product = prod,
+            strings = strings,
             onDismiss = { adjustingProduct = null },
-            onConfirm = { delta, reason ->
-                onAdjustStock(prod.id, delta, reason)
+            onConfirm = { delta, reason, expiryMs ->
+                onAdjustStock(prod.id, delta, reason, expiryMs)
                 adjustingProduct = null
             }
         )
@@ -486,24 +561,97 @@ fun InventoryScreen(
             }
         )
     }
+
+    if (showWriteOffAllConfirm) {
+        val totalExpiredUnits = expiredBatches.sumOf { it.quantity }
+        AlertDialog(
+            onDismissRequest = { showWriteOffAllConfirm = false },
+            title = { Text(strings.writeOffConfirmTitle) },
+            text = {
+                Text(
+                    "${strings.writeOffConfirmMessage}\n\n" +
+                        "${expiredBatches.size} ${strings.batchesLabel.lowercase(Locale.US)} " +
+                        "(${SmsHelper.formatQuantity(totalExpiredUnits)} units)"
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onWriteOffExpired(null)
+                        showWriteOffAllConfirm = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = DangerRed, contentColor = Color.White),
+                    modifier = Modifier.testTag("confirm_write_off_all_expired_button")
+                ) {
+                    Text(strings.writeOffExpiredStock)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showWriteOffAllConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    confirmingWriteOffProduct?.let { prod ->
+        val prodExpired = (batchesByProduct[prod.id].orEmpty()).filter {
+            it.expiryDateEpochMs != null &&
+                PosCalculations.isExpired(it.expiryDateEpochMs, now) &&
+                it.quantity > BatchManager.EPSILON
+        }
+        val expiredUnits = prodExpired.sumOf { it.quantity }
+        AlertDialog(
+            onDismissRequest = { confirmingWriteOffProduct = null },
+            title = { Text("${strings.writeOffConfirmTitle}: ${prod.name}") },
+            text = {
+                Text(
+                    "${strings.writeOffConfirmMessage}\n\n" +
+                        "${prodExpired.size} ${strings.batchesLabel.lowercase(Locale.US)} " +
+                        "(${SmsHelper.formatQuantity(expiredUnits)} ${prod.unit})"
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onWriteOffExpired(prod.id)
+                        confirmingWriteOffProduct = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = DangerRed, contentColor = Color.White),
+                    modifier = Modifier.testTag("confirm_write_off_product_${prod.id}")
+                ) {
+                    Text(strings.writeOffExpiredStock)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmingWriteOffProduct = null }) { Text("Cancel") }
+            }
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun InventoryProductCard(
     product: ProductEntity,
-    currencyCode: String,
+    productBatches: List<BatchEntity> = emptyList(),
+    settings: StoreSettingsEntity,
     strings: AppStrings,
     isAdmin: Boolean,
     markdownSuggestion: com.example.data.model.ExpiryMarkdownSuggestion? = null,
     onAdjust: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    onWriteOffExpired: () -> Unit = {},
     onApplyMarkdown: (Double) -> Unit = {}
 ) {
+    val currencyCode = settings.currencyCode
     val now = System.currentTimeMillis()
-    val isExpired = PosCalculations.isExpired(product.expiryDateEpochMs, now)
-    val isExpiring = !isExpired && PosCalculations.isExpiringWithin30Days(product.expiryDateEpochMs, now)
+    val activeBatches = remember(productBatches) { BatchManager.activeBatchesFefo(productBatches) }
+    val hasExpiredBatch = activeBatches.any { PosCalculations.isExpired(it.expiryDateEpochMs, now) }
+    val isExpired = hasExpiredBatch || PosCalculations.isExpired(product.expiryDateEpochMs, now)
+    val isExpiring = !isExpired && (
+        activeBatches.any { PosCalculations.isExpiringWithin30Days(it.expiryDateEpochMs, now) } ||
+            PosCalculations.isExpiringWithin30Days(product.expiryDateEpochMs, now)
+        )
     val isLow = product.stock <= product.minStock
     val fmt = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
 
@@ -601,7 +749,7 @@ private fun InventoryProductCard(
                         )
                     }
                 }
-                if (product.expiryDateEpochMs != null) {
+                if (activeBatches.isEmpty() && product.expiryDateEpochMs != null) {
                     val expColor = when {
                         isExpired -> DangerRed
                         isExpiring -> WarningAmber
@@ -637,12 +785,106 @@ private fun InventoryProductCard(
                 }
             }
 
+            // Per-product Batches Breakdown (FEFO order with color-coded expiry status)
+            if (activeBatches.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("product_batches_${product.id}")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "${strings.batchesLabel} (${activeBatches.size})",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        activeBatches.forEach { batch ->
+                            val batchExpired = PosCalculations.isExpired(batch.expiryDateEpochMs, now)
+                            val batchExpiring = !batchExpired && PosCalculations.isExpiringWithin30Days(batch.expiryDateEpochMs, now)
+                            val batchColor = when {
+                                batchExpired -> DangerRed
+                                batchExpiring -> WarningAmber
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                            val batchExpText = when {
+                                batch.expiryDateEpochMs == null -> strings.noExpiryLabel
+                                batchExpired -> "EXPIRED (${fmt.format(Date(batch.expiryDateEpochMs))})"
+                                else -> "Exp: ${fmt.format(Date(batch.expiryDateEpochMs))}"
+                            }
+                            val batchMarkdown = ExpiryMarkdownEngine.suggestMarkdownForBatch(product, batch, settings, now)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(
+                                        if (batchExpired || batchExpiring) batchColor.copy(alpha = 0.12f)
+                                        else Color.Transparent
+                                    )
+                                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = batchExpText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (batchExpired || batchExpiring) FontWeight.Bold else FontWeight.Medium,
+                                    color = batchColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (batchMarkdown != null) {
+                                        Text(
+                                            text = "-${SmsHelper.formatQuantity(batchMarkdown.suggestedDiscountPercent)}%",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            color = WarningAmber
+                                        )
+                                    }
+                                    Text(
+                                        text = "${SmsHelper.formatQuantity(batch.quantity)} ${product.unit}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (batchExpired) DangerRed else MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             HorizontalDivider()
 
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                if (hasExpiredBatch) {
+                    OutlinedButton(
+                        onClick = onWriteOffExpired,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.testTag("inventory_write_off_product_${product.id}")
+                    ) {
+                        Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = DangerRed, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(strings.writeOffExpiredStock, style = MaterialTheme.typography.labelSmall, color = DangerRed)
+                    }
+                }
                 if (isAdmin && markdownSuggestion != null) {
                     val pctStr = SmsHelper.formatQuantity(markdownSuggestion.suggestedDiscountPercent)
                     OutlinedButton(
@@ -1230,6 +1472,7 @@ private fun ProductEditorDialog(
                     }
                 }
                 val unit = ProductUnits.resolveDisplayUnit(selectedUnit, customUnit)
+                val parsedStock = (stock.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
                 onSave(
                     ProductEntity(
                         id = initialProduct?.id ?: "prod_${UUID.randomUUID().toString().replace("-", "").take(10)}",
@@ -1243,11 +1486,13 @@ private fun ProductEditorDialog(
                         } else {
                             initialProduct?.cost ?: 0.0
                         },
-                        stock = (stock.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0),
+                        stock = parsedStock,
                         minStock = (minStock.toDoubleOrNull() ?: 5.0).coerceAtLeast(0.0),
                         unit = unit,
                         expiryDateEpochMs = expiryMs,
-                        photoBase64 = photoBase64
+                        updatedAtMs = initialProduct?.updatedAtMs ?: System.currentTimeMillis(),
+                        photoBase64 = photoBase64,
+                        openingStock = initialProduct?.openingStock ?: parsedStock
                     )
                 )
             }) { Text("Save") }
@@ -1314,15 +1559,26 @@ private fun ProductEditorDialog(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun StockAdjustmentDialog(
     product: ProductEntity,
+    strings: AppStrings,
     onDismiss: () -> Unit,
-    onConfirm: (Double, String) -> Unit
+    onConfirm: (Double, String, Long?) -> Unit
 ) {
+    val fmt = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
+    val utcFmt = remember {
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+            isLenient = false
+        }
+    }
     var isAdd by remember { mutableStateOf(true) }
     var amountText by remember { mutableStateOf("10") }
     var reason by remember { mutableStateOf("Restock") }
+    var expiryText by remember { mutableStateOf("") }
+    var showExpiryDatePicker by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1344,8 +1600,42 @@ private fun StockAdjustmentDialog(
                     label = { Text("Quantity (${product.unit})") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("stock_adjust_qty_input")
                 )
+                if (isAdd) {
+                    OutlinedTextField(
+                        value = expiryText,
+                        onValueChange = {},
+                        readOnly = true,
+                        label = { Text(strings.batchExpiryDateLabel) },
+                        placeholder = { Text("YYYY-MM-DD (${strings.noExpiryLabel})") },
+                        trailingIcon = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (expiryText.isNotBlank()) {
+                                    IconButton(
+                                        onClick = { expiryText = "" },
+                                        modifier = Modifier.testTag("stock_adjust_expiry_clear")
+                                    ) {
+                                        Icon(Icons.Default.Close, contentDescription = "Clear expiry date")
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { showExpiryDatePicker = true },
+                                    modifier = Modifier.testTag("stock_adjust_expiry_picker_button")
+                                ) {
+                                    Icon(Icons.Default.CalendarMonth, contentDescription = "Pick batch expiry date")
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showExpiryDatePicker = true }
+                            .testTag("stock_adjust_expiry_input")
+                    )
+                }
                 OutlinedTextField(
                     value = reason,
                     onValueChange = { reason = it },
@@ -1356,17 +1646,64 @@ private fun StockAdjustmentDialog(
             }
         },
         confirmButton = {
-            Button(onClick = {
-                val qty = amountText.toDoubleOrNull() ?: 0.0
-                if (qty > 0.0) {
-                    onConfirm(if (isAdd) qty else -qty, reason.trim().ifBlank { "Manual Adjustment" })
-                }
-            }) { Text("Apply") }
+            Button(
+                onClick = {
+                    val qty = amountText.toDoubleOrNull() ?: 0.0
+                    if (qty > 0.0) {
+                        val parsedExpiryMs = if (isAdd && expiryText.isNotBlank()) {
+                            runCatching {
+                                fmt.isLenient = false
+                                fmt.parse(expiryText.trim())?.time
+                            }.getOrNull()
+                        } else {
+                            null
+                        }
+                        onConfirm(
+                            if (isAdd) qty else -qty,
+                            reason.trim().ifBlank { "Manual Adjustment" },
+                            parsedExpiryMs
+                        )
+                    }
+                },
+                modifier = Modifier.testTag("stock_adjust_confirm_button")
+            ) { Text("Apply") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
         }
     )
+
+    if (showExpiryDatePicker) {
+        val initialSelectedUtcMillis = remember(expiryText) {
+            val parsed = expiryText.trim().takeIf { it.isNotBlank() }?.let { raw ->
+                runCatching { utcFmt.parse(raw)?.time }.getOrNull()
+            }
+            parsed ?: runCatching { utcFmt.parse(fmt.format(Date()))?.time }.getOrNull()
+                ?: System.currentTimeMillis()
+        }
+        val datePickerState = rememberDatePickerState(
+            initialSelectedDateMillis = initialSelectedUtcMillis
+        )
+        DatePickerDialog(
+            onDismissRequest = { showExpiryDatePicker = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        datePickerState.selectedDateMillis?.let { selectedUtcMs ->
+                            expiryText = utcFmt.format(Date(selectedUtcMs))
+                        }
+                        showExpiryDatePicker = false
+                    },
+                    modifier = Modifier.testTag("stock_adjust_expiry_picker_confirm")
+                ) { Text("OK") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showExpiryDatePicker = false }) { Text("Cancel") }
+            }
+        ) {
+            DatePicker(state = datePickerState)
+        }
+    }
 }
 
 @Composable
