@@ -65,6 +65,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDatePickerState
@@ -127,9 +128,14 @@ fun InventoryScreen(
     strings: AppStrings,
     isAdmin: Boolean = true,
     urgentRestockCount: Int = 0,
+    lastAddedQtyByProduct: Map<String, Double> = emptyMap(),
     onSaveProduct: (ProductEntity) -> Unit,
     onDeleteProduct: (ProductEntity) -> Unit,
     onAdjustStock: (String, Double, String, Long?) -> Unit,
+    onAddStockBatch: (productId: String, quantity: Double, expiryDateEpochMs: Long?, costPerUnit: Double?) -> Unit = { id, q, exp, _ ->
+        onAdjustStock(id, q, "Add stock", exp)
+    },
+    onEditBatch: (batchId: String, newQuantity: Double, newExpiryDateEpochMs: Long?, reason: String) -> Unit = { _, _, _, _ -> },
     onWriteOffExpired: (String?) -> Unit = {},
     onImportProducts: (List<ProductEntity>) -> Unit,
     onOpenRestockList: () -> Unit = {},
@@ -147,6 +153,9 @@ fun InventoryScreen(
     var addDialogPrefillBarcode by remember { mutableStateOf("") }
     var showInventoryScanner by remember { mutableStateOf(false) }
     var adjustingProduct by remember { mutableStateOf<ProductEntity?>(null) }
+    var showAddStockDialog by remember { mutableStateOf(false) }
+    var addStockInitialProduct by remember { mutableStateOf<ProductEntity?>(null) }
+    var editingBatchTarget by remember { mutableStateOf<Pair<ProductEntity, BatchEntity>?>(null) }
     var showLogsDialog by remember { mutableStateOf(false) }
     var confirmingDelete by remember { mutableStateOf<ProductEntity?>(null) }
     var confirmingWriteOffProduct by remember { mutableStateOf<ProductEntity?>(null) }
@@ -299,6 +308,18 @@ fun InventoryScreen(
             verticalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
+            Button(
+                onClick = {
+                    addStockInitialProduct = null
+                    showAddStockDialog = true
+                },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.testTag("inventory_add_stock_button")
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(strings.addStockButton, style = MaterialTheme.typography.labelSmall)
+            }
             if (expiredBatches.isNotEmpty()) {
                 OutlinedButton(
                     onClick = { showWriteOffAllConfirm = true },
@@ -454,6 +475,13 @@ fun InventoryScreen(
                         strings = strings,
                         isAdmin = isAdmin,
                         markdownSuggestion = suggestion,
+                        onAddStock = {
+                            addStockInitialProduct = product
+                            showAddStockDialog = true
+                        },
+                        onEditBatch = { batch ->
+                            editingBatchTarget = product to batch
+                        },
                         onAdjust = { adjustingProduct = product },
                         onEdit = { editingProduct = product },
                         onDelete = { confirmingDelete = product },
@@ -526,9 +554,45 @@ fun InventoryScreen(
         )
     }
 
+    if (showAddStockDialog) {
+        AddStockBatchDialog(
+            products = products,
+            batchesByProduct = batchesByProduct,
+            lastAddedQtyByProduct = lastAddedQtyByProduct,
+            initialProduct = addStockInitialProduct,
+            currencyCode = settings.currencyCode,
+            strings = strings,
+            onDismiss = {
+                showAddStockDialog = false
+                addStockInitialProduct = null
+            },
+            onConfirm = { prodId, qty, expMs, costPerUnit ->
+                onAddStockBatch(prodId, qty, expMs, costPerUnit)
+                showAddStockDialog = false
+                addStockInitialProduct = null
+            }
+        )
+    }
+
+    editingBatchTarget?.let { (prod, batch) ->
+        EditBatchDialog(
+            product = prod,
+            batch = batch,
+            productBatches = batchesByProduct[prod.id].orEmpty(),
+            strings = strings,
+            onDismiss = { editingBatchTarget = null },
+            onConfirm = { batchId, newQty, newExpMs, reason ->
+                onEditBatch(batchId, newQty, newExpMs, reason)
+                editingBatchTarget = null
+            }
+        )
+    }
+
     adjustingProduct?.let { prod ->
         StockAdjustmentDialog(
             product = prod,
+            productBatches = batchesByProduct[prod.id].orEmpty(),
+            lastAddedQty = lastAddedQtyByProduct[prod.id],
             strings = strings,
             onDismiss = { adjustingProduct = null },
             onConfirm = { delta, reason, expiryMs ->
@@ -637,6 +701,8 @@ private fun InventoryProductCard(
     strings: AppStrings,
     isAdmin: Boolean,
     markdownSuggestion: com.example.data.model.ExpiryMarkdownSuggestion? = null,
+    onAddStock: () -> Unit = {},
+    onEditBatch: (BatchEntity) -> Unit = {},
     onAdjust: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
@@ -861,6 +927,17 @@ private fun InventoryProductCard(
                                         fontWeight = FontWeight.Bold,
                                         color = if (batchExpired) DangerRed else MaterialTheme.colorScheme.onSurface
                                     )
+                                    IconButton(
+                                        onClick = { onEditBatch(batch) },
+                                        modifier = Modifier.testTag("edit_batch_${batch.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Edit,
+                                            contentDescription = "${strings.editBatchAction} ${product.name}",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -874,6 +951,15 @@ private fun InventoryProductCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                OutlinedButton(
+                    onClick = onAddStock,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.testTag("inventory_add_stock_product_${product.id}")
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, tint = SuccessGreen, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(strings.addStockButton, style = MaterialTheme.typography.labelSmall, color = SuccessGreen)
+                }
                 if (hasExpiredBatch) {
                     OutlinedButton(
                         onClick = onWriteOffExpired,
@@ -965,10 +1051,14 @@ private fun ProductEditorDialog(
     }
     var unitMenuOpen by remember { mutableStateOf(false) }
 
+    var isPerishable by remember {
+        mutableStateOf(initialProduct?.isPerishable ?: false)
+    }
     var expiryText by remember {
         mutableStateOf(initialProduct?.expiryDateEpochMs?.let { fmt.format(Date(it)) }.orEmpty())
     }
     var showExpiryDatePicker by remember { mutableStateOf(false) }
+    var showMonthYearPicker by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     var isLookingUp by remember { mutableStateOf(false) }
@@ -1353,94 +1443,142 @@ private fun ProductEditorDialog(
                     )
                 }
 
-                // Optional Expiry Date with Calendar Date Picker + quick presets
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                // Perishable product switch (requires expiry date when adding stock)
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    OutlinedTextField(
-                        value = expiryText,
-                        onValueChange = {
-                            expiryText = it
-                            errorMsg = null
-                        },
-                        label = { Text("Expiry Date (optional)") },
-                        placeholder = { Text("YYYY-MM-DD") },
-                        singleLine = true,
-                        trailingIcon = {
-                            if (expiryText.isNotBlank()) {
-                                IconButton(
-                                    onClick = {
-                                        expiryText = ""
-                                        errorMsg = null
-                                    },
-                                    modifier = Modifier.testTag("product_expiry_clear_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Close,
-                                        contentDescription = "Clear expiry date"
-                                    )
-                                }
-                            }
-                        },
+                    Row(
                         modifier = Modifier
-                            .weight(1f)
-                            .testTag("product_expiry_input")
-                    )
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier
-                            .size(54.dp)
-                            .clickable { showExpiryDatePicker = true }
-                            .testTag("product_expiry_date_picker_button")
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Default.CalendarMonth,
-                                contentDescription = "Pick expiry date",
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = strings.perishableLabel,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = if (isPerishable) strings.perishableHelper else strings.nonPerishableNote,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = isPerishable,
+                            onCheckedChange = { checked ->
+                                isPerishable = checked
+                                if (!checked) {
+                                    expiryText = ""
+                                }
+                                errorMsg = null
+                            },
+                            modifier = Modifier.testTag("product_perishable_switch")
+                        )
                     }
                 }
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    FilterChip(
-                        selected = false,
-                        onClick = { showExpiryDatePicker = true },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Default.CalendarMonth,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        },
-                        label = { Text("Pick Date") },
-                        modifier = Modifier.testTag("product_expiry_pick_date_chip")
-                    )
-                    listOf("+7d" to 7L, "+25d" to 25L, "+90d" to 90L, "+365d" to 365L).forEach { (lbl, days) ->
-                        FilterChip(
-                            selected = false,
-                            onClick = {
-                                expiryText = fmt.format(Date(System.currentTimeMillis() + days * PosCalculations.MILLIS_PER_DAY))
+
+                // Expiry Date controls (shown when Perishable is ON)
+                if (isPerishable) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = expiryText,
+                            onValueChange = {
+                                expiryText = it
                                 errorMsg = null
                             },
-                            label = { Text(lbl) }
+                            label = { Text("Expiry Date (optional)") },
+                            placeholder = { Text("YYYY-MM-DD") },
+                            singleLine = true,
+                            trailingIcon = {
+                                if (expiryText.isNotBlank()) {
+                                    IconButton(
+                                        onClick = {
+                                            expiryText = ""
+                                            errorMsg = null
+                                        },
+                                        modifier = Modifier.testTag("product_expiry_clear_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Clear expiry date"
+                                        )
+                                    }
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("product_expiry_input")
                         )
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier
+                                .size(54.dp)
+                                .clickable { showExpiryDatePicker = true }
+                                .testTag("product_expiry_date_picker_button")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.CalendarMonth,
+                                    contentDescription = "Pick expiry date",
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
                     }
-                    if (expiryText.isNotBlank()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
                         FilterChip(
                             selected = false,
-                            onClick = {
-                                expiryText = ""
-                                errorMsg = null
+                            onClick = { showExpiryDatePicker = true },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.CalendarMonth,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
                             },
-                            label = { Text("Clear") }
+                            label = { Text("Pick Date") },
+                            modifier = Modifier.testTag("product_expiry_pick_date_chip")
                         )
+                        FilterChip(
+                            selected = false,
+                            onClick = { showMonthYearPicker = true },
+                            label = { Text(strings.monthYearShortcutLabel) },
+                            modifier = Modifier.testTag("product_expiry_month_year_chip")
+                        )
+                        listOf("+7d" to 7L, "+25d" to 25L, "+90d" to 90L, "+365d" to 365L).forEach { (lbl, days) ->
+                            FilterChip(
+                                selected = false,
+                                onClick = {
+                                    expiryText = fmt.format(Date(System.currentTimeMillis() + days * PosCalculations.MILLIS_PER_DAY))
+                                    errorMsg = null
+                                },
+                                label = { Text(lbl) }
+                            )
+                        }
+                        if (expiryText.isNotBlank()) {
+                            FilterChip(
+                                selected = false,
+                                onClick = {
+                                    expiryText = ""
+                                    errorMsg = null
+                                },
+                                label = { Text("Clear") }
+                            )
+                        }
                     }
                 }
 
@@ -1460,7 +1598,7 @@ private fun ProductEditorDialog(
                     errorMsg = "Enter a valid selling price"
                     return@Button
                 }
-                val expiryMs = if (expiryText.isBlank()) {
+                val expiryMs = if (!isPerishable || expiryText.isBlank()) {
                     null
                 } else {
                     try {
@@ -1490,6 +1628,7 @@ private fun ProductEditorDialog(
                         minStock = (minStock.toDoubleOrNull() ?: 5.0).coerceAtLeast(0.0),
                         unit = unit,
                         expiryDateEpochMs = expiryMs,
+                        isPerishable = isPerishable,
                         updatedAtMs = initialProduct?.updatedAtMs ?: System.currentTimeMillis(),
                         photoBase64 = photoBase64,
                         openingStock = initialProduct?.openingStock ?: parsedStock
@@ -1501,6 +1640,24 @@ private fun ProductEditorDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         }
     )
+
+    if (showMonthYearPicker) {
+        val currentParsedMs = remember(expiryText) {
+            expiryText.trim().takeIf { it.isNotBlank() }?.let { raw ->
+                runCatching { utcFmt.parse(raw)?.time }.getOrNull()
+            }
+        }
+        MonthYearPickerDialog(
+            initialEpochMs = currentParsedMs,
+            strings = strings,
+            onDismiss = { showMonthYearPicker = false },
+            onSelectEpochMs = { resolvedMs ->
+                expiryText = BatchManager.expiryDayKey(resolvedMs).orEmpty()
+                errorMsg = null
+                showMonthYearPicker = false
+            }
+        )
+    }
 
     if (showExpiryDatePicker) {
         val initialSelectedUtcMillis = remember(expiryText) {
@@ -1559,32 +1716,39 @@ private fun ProductEditorDialog(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun StockAdjustmentDialog(
     product: ProductEntity,
+    productBatches: List<BatchEntity>,
+    lastAddedQty: Double?,
     strings: AppStrings,
     onDismiss: () -> Unit,
     onConfirm: (Double, String, Long?) -> Unit
 ) {
-    val fmt = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
-    val utcFmt = remember {
-        SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
-            isLenient = false
+    var isAdd by remember { mutableStateOf(true) }
+    var amountText by remember {
+        mutableStateOf(lastAddedQty?.let { SmsHelper.formatQuantity(it) } ?: "10")
+    }
+    var reason by remember { mutableStateOf("Restock") }
+    var expiryDateEpochMs by remember { mutableStateOf<Long?>(null) }
+    var warningConfirmed by remember { mutableStateOf(false) }
+
+    val expiryWarning = remember(isAdd, expiryDateEpochMs, productBatches, product.isPerishable) {
+        if (isAdd && product.isPerishable) {
+            BatchManager.evaluateExpiryWarning(expiryDateEpochMs, productBatches)
+        } else {
+            com.example.util.ExpiryDateWarning()
         }
     }
-    var isAdd by remember { mutableStateOf(true) }
-    var amountText by remember { mutableStateOf("10") }
-    var reason by remember { mutableStateOf("Restock") }
-    var expiryText by remember { mutableStateOf("") }
-    var showExpiryDatePicker by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Adjust Stock: ${product.name}") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Text(
                     "Current Stock: ${SmsHelper.formatQuantity(product.stock)} ${product.unit}",
                     style = MaterialTheme.typography.bodyMedium,
@@ -1605,36 +1769,38 @@ private fun StockAdjustmentDialog(
                         .testTag("stock_adjust_qty_input")
                 )
                 if (isAdd) {
-                    OutlinedTextField(
-                        value = expiryText,
-                        onValueChange = {},
-                        readOnly = true,
-                        label = { Text(strings.batchExpiryDateLabel) },
-                        placeholder = { Text("YYYY-MM-DD (${strings.noExpiryLabel})") },
-                        trailingIcon = {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (expiryText.isNotBlank()) {
-                                    IconButton(
-                                        onClick = { expiryText = "" },
-                                        modifier = Modifier.testTag("stock_adjust_expiry_clear")
-                                    ) {
-                                        Icon(Icons.Default.Close, contentDescription = "Clear expiry date")
-                                    }
-                                }
-                                IconButton(
-                                    onClick = { showExpiryDatePicker = true },
-                                    modifier = Modifier.testTag("stock_adjust_expiry_picker_button")
-                                ) {
-                                    Icon(Icons.Default.CalendarMonth, contentDescription = "Pick batch expiry date")
-                                }
-                            }
-                        },
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { showExpiryDatePicker = true }
-                            .testTag("stock_adjust_expiry_input")
-                    )
+                    if (product.isPerishable) {
+                        ExpiryDateSelectorRow(
+                            expiryDateEpochMs = expiryDateEpochMs,
+                            isRequired = true,
+                            strings = strings,
+                            onExpiryChange = { newMs ->
+                                expiryDateEpochMs = newMs
+                                warningConfirmed = false
+                            },
+                            testTagPrefix = "stock_adjust_expiry"
+                        )
+                        ExpiryWarningConfirmationCard(
+                            warning = expiryWarning,
+                            confirmed = warningConfirmed,
+                            onConfirmedChange = { warningConfirmed = it },
+                            strings = strings,
+                            testTagPrefix = "stock_adjust_expiry_warning"
+                        )
+                    } else {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = InfoBlue.copy(alpha = 0.1f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = strings.nonPerishableNote,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = InfoBlue,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
                 }
                 OutlinedTextField(
                     value = reason,
@@ -1646,25 +1812,20 @@ private fun StockAdjustmentDialog(
             }
         },
         confirmButton = {
+            val parsedQty = amountText.toDoubleOrNull() ?: 0.0
+            val expiryValid = !isAdd || !product.isPerishable || expiryDateEpochMs != null
+            val warningSatisfied = !expiryWarning.hasWarning || warningConfirmed
             Button(
                 onClick = {
-                    val qty = amountText.toDoubleOrNull() ?: 0.0
-                    if (qty > 0.0) {
-                        val parsedExpiryMs = if (isAdd && expiryText.isNotBlank()) {
-                            runCatching {
-                                fmt.isLenient = false
-                                fmt.parse(expiryText.trim())?.time
-                            }.getOrNull()
-                        } else {
-                            null
-                        }
+                    if (parsedQty > 0.0 && expiryValid && warningSatisfied) {
                         onConfirm(
-                            if (isAdd) qty else -qty,
+                            if (isAdd) parsedQty else -parsedQty,
                             reason.trim().ifBlank { "Manual Adjustment" },
-                            parsedExpiryMs
+                            if (isAdd && product.isPerishable) expiryDateEpochMs else null
                         )
                     }
                 },
+                enabled = parsedQty > 0.0 && expiryValid && warningSatisfied,
                 modifier = Modifier.testTag("stock_adjust_confirm_button")
             ) { Text("Apply") }
         },
@@ -1672,38 +1833,6 @@ private fun StockAdjustmentDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         }
     )
-
-    if (showExpiryDatePicker) {
-        val initialSelectedUtcMillis = remember(expiryText) {
-            val parsed = expiryText.trim().takeIf { it.isNotBlank() }?.let { raw ->
-                runCatching { utcFmt.parse(raw)?.time }.getOrNull()
-            }
-            parsed ?: runCatching { utcFmt.parse(fmt.format(Date()))?.time }.getOrNull()
-                ?: System.currentTimeMillis()
-        }
-        val datePickerState = rememberDatePickerState(
-            initialSelectedDateMillis = initialSelectedUtcMillis
-        )
-        DatePickerDialog(
-            onDismissRequest = { showExpiryDatePicker = false },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        datePickerState.selectedDateMillis?.let { selectedUtcMs ->
-                            expiryText = utcFmt.format(Date(selectedUtcMs))
-                        }
-                        showExpiryDatePicker = false
-                    },
-                    modifier = Modifier.testTag("stock_adjust_expiry_picker_confirm")
-                ) { Text("OK") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showExpiryDatePicker = false }) { Text("Cancel") }
-            }
-        ) {
-            DatePicker(state = datePickerState)
-        }
-    }
 }
 
 @Composable

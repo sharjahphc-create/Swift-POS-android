@@ -30,7 +30,7 @@ import com.example.util.PinSecurity
         SupplierPaymentEntity::class,
         CashMovementEntity::class
     ],
-    version = 16,
+    version = 17,
     exportSchema = false
 )
 abstract class SwiftPosDatabase : RoomDatabase() {
@@ -397,6 +397,24 @@ abstract class SwiftPosDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_16_17 = object : Migration(16, 17) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `products` ADD COLUMN `isPerishable` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    """
+                    UPDATE `products`
+                    SET `isPerishable` = 1
+                    WHERE `expiryDateEpochMs` IS NOT NULL
+                       OR `id` IN (
+                           SELECT DISTINCT `productId` FROM `batches`
+                           WHERE `expiryDateEpochMs` IS NOT NULL
+                       )
+                    """.trimIndent()
+                )
+                db.execSQL("ALTER TABLE `store_settings` ADD COLUMN `requireApprovalStockAdjust` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): SwiftPosDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -418,7 +436,8 @@ abstract class SwiftPosDatabase : RoomDatabase() {
                     MIGRATION_12_13,
                     MIGRATION_13_14,
                     MIGRATION_14_15,
-                    MIGRATION_15_16
+                    MIGRATION_15_16,
+                    MIGRATION_16_17
                 )
                     .build()
                     .also { INSTANCE = it }
@@ -587,8 +606,11 @@ abstract class SwiftPosDatabase : RoomDatabase() {
                         expiryDateEpochMs = null
                     )
                 )
-                dao.upsertProducts(starterProducts)
-                val starterBatches = starterProducts.filter { it.stock > 0.0 }.map { p ->
+                val starterProductsWithPerishable = starterProducts.map { p ->
+                    p.copy(isPerishable = p.expiryDateEpochMs != null)
+                }
+                dao.upsertProducts(starterProductsWithPerishable)
+                val starterBatches = starterProductsWithPerishable.filter { it.stock > 0.0 }.map { p ->
                     BatchEntity(
                         id = "batch_seed_${p.id}",
                         productId = p.id,

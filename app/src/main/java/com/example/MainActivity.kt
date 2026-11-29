@@ -158,6 +158,7 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
     val purchases by viewModel.purchases.collectAsStateWithLifecycle()
     val supplierPayments by viewModel.supplierPayments.collectAsStateWithLifecycle()
     val supplierPayableSummaries by viewModel.supplierPayableSummaries.collectAsStateWithLifecycle()
+    val lastAddedQtyByProduct by viewModel.lastAddedQtyByProduct.collectAsStateWithLifecycle()
     val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
     val loginLockoutState by viewModel.loginLockoutState.collectAsStateWithLifecycle()
     val pendingPinChangeStaff by viewModel.pendingPinChangeStaff.collectAsStateWithLifecycle()
@@ -564,6 +565,8 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                         ReceiveStockScreen(
                                             staffRole = staff.staffRole,
                                             products = products,
+                                            batches = batches,
+                                            lastAddedQtyByProduct = lastAddedQtyByProduct,
                                             suppliers = suppliers,
                                             purchases = purchases,
                                             supplierPayments = supplierPayments,
@@ -716,9 +719,16 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                             strings = strings,
                                             isAdmin = staff.staffRole == StaffRole.ADMIN,
                                             urgentRestockCount = urgentRestockCount,
+                                            lastAddedQtyByProduct = lastAddedQtyByProduct,
                                             onSaveProduct = { viewModel.saveProduct(it) },
                                             onDeleteProduct = { viewModel.deleteProduct(it) },
                                             onAdjustStock = { id, d, r, exp -> viewModel.adjustStock(id, d, r, exp) },
+                                            onAddStockBatch = { id, qty, exp, cost ->
+                                                viewModel.addStockBatch(id, qty, exp, cost)
+                                            },
+                                            onEditBatch = { batchId, newQty, newExp, reason ->
+                                                viewModel.editBatch(batchId, newQty, newExp, reason)
+                                            },
                                             onWriteOffExpired = { prodId -> viewModel.writeOffExpiredStock(prodId) },
                                             onImportProducts = { viewModel.importProducts(it) },
                                             onOpenRestockList = { showRestockList = true },

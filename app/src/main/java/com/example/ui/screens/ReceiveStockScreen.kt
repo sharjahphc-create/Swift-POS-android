@@ -78,6 +78,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.local.BatchEntity
 import com.example.data.local.ProductEntity
 import com.example.data.local.PurchaseEntity
 import com.example.data.local.StoreSettingsEntity
@@ -92,6 +93,7 @@ import com.example.ui.theme.InfoBlue
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.SuccessGreen
 import com.example.ui.theme.WarningAmber
+import com.example.util.BatchManager
 import com.example.util.PurchaseEngine
 import com.example.util.PurchaseLineItem
 import com.example.util.SupplierLedgerEntry
@@ -110,7 +112,8 @@ private data class DraftPurchaseLine(
     val product: ProductEntity,
     val qtyText: String = "1",
     val unitCostText: String = "",
-    val expiryDateEpochMs: Long? = null
+    val expiryDateEpochMs: Long? = null,
+    val expiryWarningConfirmed: Boolean = false
 ) {
     val parsedQty: Double
         get() = qtyText.trim().toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
@@ -127,7 +130,7 @@ private data class DraftPurchaseLine(
         unit = product.unit,
         quantity = parsedQty,
         unitCost = parsedUnitCost,
-        expiryDateEpochMs = expiryDateEpochMs
+        expiryDateEpochMs = if (product.isPerishable) expiryDateEpochMs else null
     )
 }
 
@@ -142,6 +145,8 @@ fun ReceiveStockScreen(
     supplierPayableSummaries: List<SupplierPayableSummary>,
     settings: StoreSettingsEntity,
     strings: AppStrings,
+    batches: List<BatchEntity> = emptyList(),
+    lastAddedQtyByProduct: Map<String, Double> = emptyMap(),
     onBack: () -> Unit,
     onSaveSupplier: (SupplierEntity, ((Result<SupplierEntity>) -> Unit)?) -> Unit,
     onRecordPurchase: (
@@ -226,7 +231,6 @@ fun ReceiveStockScreen(
     var productSearchQuery by remember { mutableStateOf("") }
     var showScannerDialog by remember { mutableStateOf(false) }
     var draftLines by remember { mutableStateOf<List<DraftPurchaseLine>>(emptyList()) }
-    var expiryPickerLineKey by remember { mutableStateOf<String?>(null) }
     var paidAmountText by remember { mutableStateOf("0") }
     var isSavingPurchase by remember { mutableStateOf(false) }
 
@@ -265,6 +269,8 @@ fun ReceiveStockScreen(
         supplierPayableSummaries.count { it.balanceOwed > 0.005 }
     }
 
+    val batchesByProduct = remember(batches) { batches.groupBy { it.productId } }
+
     fun addProductToDraft(product: ProductEntity) {
         val existingIdx = draftLines.indexOfFirst { it.product.id == product.id }
         if (existingIdx >= 0) {
@@ -277,11 +283,14 @@ fun ReceiveStockScreen(
         } else {
             val defaultCost = if (product.cost > 0.0) product.cost else product.price
             val formattedCost = String.format(Locale.US, "%.2f", defaultCost)
+            val suggestedQty = lastAddedQtyByProduct[product.id] ?: 1.0
+            val formattedSuggestedQty = formatStockQty(suggestedQty)
             draftLines = draftLines + DraftPurchaseLine(
                 product = product,
-                qtyText = "1",
+                qtyText = formattedSuggestedQty,
                 unitCostText = formattedCost,
-                expiryDateEpochMs = null
+                expiryDateEpochMs = null,
+                expiryWarningConfirmed = false
             )
         }
     }
@@ -750,10 +759,11 @@ fun ReceiveStockScreen(
                     }
                 } else {
                     items(draftLines, key = { it.lineKey }) { line ->
+                        val existingProdBatches = batchesByProduct[line.product.id].orEmpty()
                         DraftPurchaseLineCard(
                             line = line,
+                            existingBatches = existingProdBatches,
                             currency = currency,
-                            dateFormat = dateFormat,
                             strings = strings,
                             onQtyChange = { newQty ->
                                 draftLines = draftLines.map {
@@ -765,10 +775,16 @@ fun ReceiveStockScreen(
                                     if (it.lineKey == line.lineKey) it.copy(unitCostText = newCost) else it
                                 }
                             },
-                            onPickExpiry = { expiryPickerLineKey = line.lineKey },
-                            onClearExpiry = {
+                            onExpiryChange = { newMs ->
                                 draftLines = draftLines.map {
-                                    if (it.lineKey == line.lineKey) it.copy(expiryDateEpochMs = null) else it
+                                    if (it.lineKey == line.lineKey) {
+                                        it.copy(expiryDateEpochMs = newMs, expiryWarningConfirmed = false)
+                                    } else it
+                                }
+                            },
+                            onWarningConfirmedChange = { confirmed ->
+                                draftLines = draftLines.map {
+                                    if (it.lineKey == line.lineKey) it.copy(expiryWarningConfirmed = confirmed) else it
                                 }
                             },
                             onRemove = {
@@ -875,11 +891,31 @@ fun ReceiveStockScreen(
                                         onStatusMessage("Please select or add a supplier first", true)
                                         return@Button
                                     }
-                                    val validItems = draftLines
-                                        .map { it.toPurchaseLineItem() }
-                                        .filter { it.quantity > 0.0 }
+                                    val validDrafts = draftLines.filter { it.parsedQty > 0.0 }
+                                    val validItems = validDrafts.map { it.toPurchaseLineItem() }
                                     if (validItems.isEmpty()) {
                                         onStatusMessage("Add at least one product with quantity > 0", true)
+                                        return@Button
+                                    }
+                                    val missingExpiryLine = validDrafts.firstOrNull {
+                                        it.product.isPerishable && it.expiryDateEpochMs == null
+                                    }
+                                    if (missingExpiryLine != null) {
+                                        onStatusMessage("${strings.expiryDateRequiredError}: ${missingExpiryLine.product.name}", true)
+                                        return@Button
+                                    }
+                                    val unconfirmedWarningLine = validDrafts.firstOrNull { line ->
+                                        if (!line.product.isPerishable) false
+                                        else {
+                                            val w = BatchManager.evaluateExpiryWarning(
+                                                line.expiryDateEpochMs,
+                                                batchesByProduct[line.product.id].orEmpty()
+                                            )
+                                            w.hasWarning && !line.expiryWarningConfirmed
+                                        }
+                                    }
+                                    if (unconfirmedWarningLine != null) {
+                                        onStatusMessage("${strings.expiryWarningConfirmCheckbox}: ${unconfirmedWarningLine.product.name}", true)
                                         return@Button
                                     }
                                     isSavingPurchase = true
@@ -1084,36 +1120,6 @@ fun ReceiveStockScreen(
         }
     }
 
-    // Batch Expiry Date Picker for a Draft Line
-    val activeExpiryKey = expiryPickerLineKey
-    if (activeExpiryKey != null) {
-        val targetLine = draftLines.firstOrNull { it.lineKey == activeExpiryKey }
-        val datePickerState = rememberDatePickerState(
-            initialSelectedDateMillis = targetLine?.expiryDateEpochMs ?: System.currentTimeMillis()
-        )
-        DatePickerDialog(
-            onDismissRequest = { expiryPickerLineKey = null },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val picked = datePickerState.selectedDateMillis
-                        if (picked != null) {
-                            draftLines = draftLines.map {
-                                if (it.lineKey == activeExpiryKey) it.copy(expiryDateEpochMs = picked) else it
-                            }
-                        }
-                        expiryPickerLineKey = null
-                    }
-                ) { Text("OK") }
-            },
-            dismissButton = {
-                TextButton(onClick = { expiryPickerLineKey = null }) { Text("Cancel") }
-            }
-        ) {
-            DatePicker(state = datePickerState)
-        }
-    }
-
     // Camera Barcode Scanner Dialog
     if (showScannerDialog) {
         CameraBarcodeScannerDialog(
@@ -1190,13 +1196,13 @@ fun ReceiveStockScreen(
 @Composable
 private fun DraftPurchaseLineCard(
     line: DraftPurchaseLine,
+    existingBatches: List<BatchEntity>,
     currency: String,
-    dateFormat: SimpleDateFormat,
     strings: AppStrings,
     onQtyChange: (String) -> Unit,
     onUnitCostChange: (String) -> Unit,
-    onPickExpiry: () -> Unit,
-    onClearExpiry: () -> Unit,
+    onExpiryChange: (Long?) -> Unit,
+    onWarningConfirmedChange: (Boolean) -> Unit,
     onRemove: () -> Unit
 ) {
     val projectedAvgCost = remember(line.product.stock, line.product.cost, line.parsedQty, line.parsedUnitCost) {
@@ -1206,6 +1212,13 @@ private fun DraftPurchaseLineCard(
             addedQty = line.parsedQty,
             newUnitCost = line.parsedUnitCost
         )
+    }
+    val expiryWarning = remember(line.expiryDateEpochMs, existingBatches, line.product.isPerishable) {
+        if (line.product.isPerishable) {
+            BatchManager.evaluateExpiryWarning(line.expiryDateEpochMs, existingBatches)
+        } else {
+            com.example.util.ExpiryDateWarning()
+        }
     }
 
     Surface(
@@ -1234,7 +1247,8 @@ private fun DraftPurchaseLineCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "Current stock: ${formatStockQty(line.product.stock)} ${line.product.unit}",
+                        text = "Current stock: ${formatStockQty(line.product.stock)} ${line.product.unit}" +
+                            if (line.product.isPerishable) " • ${strings.perishableLabel}" else "",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1283,45 +1297,48 @@ private fun DraftPurchaseLineCard(
                 )
             }
 
-            // Weighted Avg Cost preview + Batch Expiry Date selector
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            // Weighted Avg Cost preview
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = InfoBlue.copy(alpha = 0.1f)
             ) {
+                Text(
+                    text = "${strings.weightedAvgCostLabel}: ${SupportedLocales.formatMoney(line.product.cost, currency)} -> ${SupportedLocales.formatMoney(projectedAvgCost, currency)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = JetBrainsMonoFontFamily,
+                    color = InfoBlue,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+
+            // Shared Batch Expiry Date selector (Date Picker + Month/Year shortcut + warning confirm)
+            if (line.product.isPerishable) {
+                ExpiryDateSelectorRow(
+                    expiryDateEpochMs = line.expiryDateEpochMs,
+                    isRequired = true,
+                    strings = strings,
+                    onExpiryChange = onExpiryChange,
+                    testTagPrefix = "receive_expiry_${line.product.id}"
+                )
+                ExpiryWarningConfirmationCard(
+                    warning = expiryWarning,
+                    confirmed = line.expiryWarningConfirmed,
+                    onConfirmedChange = onWarningConfirmedChange,
+                    strings = strings,
+                    testTagPrefix = "receive_expiry_warning_${line.product.id}"
+                )
+            } else {
                 Surface(
                     shape = RoundedCornerShape(8.dp),
-                    color = InfoBlue.copy(alpha = 0.1f)
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "${strings.weightedAvgCostLabel}: ${SupportedLocales.formatMoney(line.product.cost, currency)} -> ${SupportedLocales.formatMoney(projectedAvgCost, currency)}",
+                        text = strings.nonPerishableNote,
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = JetBrainsMonoFontFamily,
-                        color = InfoBlue,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
                     )
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(
-                        onClick = onPickExpiry,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                    ) {
-                        Icon(Icons.Default.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = line.expiryDateEpochMs?.let { dateFormat.format(Date(it)) } ?: "Expiry",
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                    }
-                    if (line.expiryDateEpochMs != null) {
-                        IconButton(
-                            onClick = onClearExpiry,
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Icon(Icons.Default.Close, contentDescription = "Clear expiry", modifier = Modifier.size(14.dp))
-                        }
-                    }
                 }
             }
         }

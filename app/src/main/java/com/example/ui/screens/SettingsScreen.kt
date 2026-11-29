@@ -1374,6 +1374,7 @@ private fun ManagerApprovalSettingsCard(
                 if (settings.requireApprovalCashOut) {
                     add("${strings.requireApprovalCashOut} (> ${SupportedLocales.formatMoney(settings.approvalCashOutLimit, settings.currencyCode)})")
                 }
+                if (settings.requireApprovalStockAdjust) add(strings.requireApprovalStockAdjust)
             }
             Text(
                 text = if (activeRules.isEmpty()) "No manager approval rules active." else activeRules.joinToString(" • "),
@@ -1518,6 +1519,16 @@ private fun ManagerApprovalSettingsCard(
                     }
                 }
             }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+            ManagerApprovalSwitchRow(
+                label = strings.requireApprovalStockAdjust,
+                checked = settings.requireApprovalStockAdjust,
+                testTag = "switch_approval_stock_adjust",
+                onCheckedChange = { checked ->
+                    onUpdateSettings(settings.copy(requireApprovalStockAdjust = checked))
+                }
+            )
         }
     }
 }

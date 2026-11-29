@@ -69,7 +69,8 @@ data class DriveSnapshot(
 data class DriveSyncOutcome(
     val mergedSnapshot: DriveSnapshot,
     val remoteModifiedTime: String?,
-    val fileId: String
+    val fileId: String,
+    val needsFollowUpSync: Boolean = false
 )
 
 class DriveAuthRequiredException(message: String) : IOException(message)
@@ -370,7 +371,7 @@ class GoogleDriveSyncRepository(
     private class UnauthorizedDriveException : IOException("Drive token unauthorized (401)")
 
     companion object {
-        const val CURRENT_SCHEMA_VERSION = 14
+        const val CURRENT_SCHEMA_VERSION = 15
         private const val OPENING_STOCK_SCHEMA_VERSION = 10
         const val SYNC_FOLDER_NAME = "SwiftPOS Sync"
         const val SYNC_FILE_NAME = "swiftpos_store_data.json"
@@ -720,7 +721,7 @@ class GoogleDriveSyncRepository(
             return out
         }
 
-        private fun pickMostAdvancedSale(a: SaleEntity, b: SaleEntity): SaleEntity {
+        fun pickMostAdvancedSale(a: SaleEntity, b: SaleEntity): SaleEntity {
             fun statusRank(s: String): Int = when (s) {
                 SaleStatus.REFUNDED.name -> 3
                 SaleStatus.PARTIAL_REFUND.name -> 2
@@ -800,6 +801,7 @@ class GoogleDriveSyncRepository(
                             put("requireApprovalProductDelete", st.requireApprovalProductDelete)
                             put("requireApprovalCashOut", st.requireApprovalCashOut)
                             put("approvalCashOutLimit", st.approvalCashOutLimit.coerceAtLeast(0.0))
+                            put("requireApprovalStockAdjust", st.requireApprovalStockAdjust)
                         }
                     )
                 }
@@ -838,6 +840,7 @@ class GoogleDriveSyncRepository(
                                     put("minStock", p.minStock.coerceAtLeast(0.0))
                                     put("unit", p.unit.take(30))
                                     p.expiryDateEpochMs?.let { put("expiryDateEpochMs", it) }
+                                    put("isPerishable", p.isPerishable)
                                     put("updatedAtMs", p.updatedAtMs)
                                     p.photoBase64?.takeIf { it.isNotBlank() }?.let { put("photoBase64", it.take(120_000)) }
                                 }
@@ -1228,7 +1231,8 @@ class GoogleDriveSyncRepository(
                         requireApprovalProductDelete = s.optBoolean("requireApprovalProductDelete", false),
                         requireApprovalCashOut = s.optBoolean("requireApprovalCashOut", true),
                         approvalCashOutLimit = s.optDouble("approvalCashOutLimit", 100.0)
-                            .takeIf { !it.isNaN() && !it.isInfinite() }?.coerceAtLeast(0.0) ?: 100.0
+                            .takeIf { !it.isNaN() && !it.isInfinite() }?.coerceAtLeast(0.0) ?: 100.0,
+                        requireApprovalStockAdjust = s.optBoolean("requireApprovalStockAdjust", false)
                     )
                 }
 
@@ -1305,7 +1309,8 @@ class GoogleDriveSyncRepository(
                     .groupBy { it.productId }
                     .mapValues { (_, logs) -> logs.sumOf { it.delta } }
 
-                val productList = buildList {
+                val productsWithExplicitPerishable = mutableSetOf<String>()
+                val rawProductList = buildList {
                     val arr = root.optJSONArray("products") ?: JSONArray()
                     for (i in 0 until arr.length()) {
                         val o = arr.optJSONObject(i) ?: continue
@@ -1320,6 +1325,18 @@ class GoogleDriveSyncRepository(
                             // Compatible with v9 and older snapshots that lack openingStock
                             StockLedger.roundStock(parsedStock - (stockDeltaSumByProduct[id] ?: 0.0))
                         }
+                        val parsedExpiry = if (o.has("expiryDateEpochMs") && !o.isNull("expiryDateEpochMs")) {
+                            o.optLong("expiryDateEpochMs")
+                        } else null
+                        val hasExplicitPerishable = o.has("isPerishable") && !o.isNull("isPerishable")
+                        if (hasExplicitPerishable) {
+                            productsWithExplicitPerishable.add(id.take(128))
+                        }
+                        val parsedPerishable = if (hasExplicitPerishable) {
+                            o.optBoolean("isPerishable", false)
+                        } else {
+                            parsedExpiry != null
+                        }
                         add(
                             ProductEntity(
                                 id = id.take(128),
@@ -1332,9 +1349,8 @@ class GoogleDriveSyncRepository(
                                 stock = parsedStock,
                                 minStock = o.optDouble("minStock", 5.0).coerceAtLeast(0.0),
                                 unit = o.optString("unit", "PCs").ifBlank { "PCs" }.take(30),
-                                expiryDateEpochMs = if (o.has("expiryDateEpochMs") && !o.isNull("expiryDateEpochMs")) {
-                                    o.optLong("expiryDateEpochMs")
-                                } else null,
+                                expiryDateEpochMs = parsedExpiry,
+                                isPerishable = parsedPerishable,
                                 updatedAtMs = o.optLong("updatedAtMs", 0L).coerceAtLeast(0L),
                                 photoBase64 = o.optString("photoBase64", "").takeIf { it.isNotBlank() }?.take(120_000),
                                 openingStock = parsedOpeningStock
@@ -1592,7 +1608,7 @@ class GoogleDriveSyncRepository(
                     }
                 } else {
                     // Backward compatibility with v10 and older snapshots: synthesize one batch per product with stock > 0
-                    productList.filter { it.stock > BatchManager.EPSILON }.map { p ->
+                    rawProductList.filter { it.stock > BatchManager.EPSILON }.map { p ->
                         BatchEntity(
                             id = "batch_legacy_${p.id}",
                             productId = p.id,
@@ -1602,6 +1618,20 @@ class GoogleDriveSyncRepository(
                             receivedAtMs = p.updatedAtMs,
                             updatedAtMs = p.updatedAtMs
                         )
+                    }
+                }
+
+                // Backward compatibility with v14 and older snapshots: products without an explicit
+                // isPerishable flag become perishable if they have any expiry date or dated batch.
+                val productIdsWithDatedBatches = parsedBatches
+                    .filter { it.expiryDateEpochMs != null }
+                    .map { it.productId }
+                    .toSet()
+                val productList = rawProductList.map { p ->
+                    if (p.id in productsWithExplicitPerishable) {
+                        p
+                    } else {
+                        p.copy(isPerishable = p.expiryDateEpochMs != null || p.id in productIdsWithDatedBatches)
                     }
                 }
 

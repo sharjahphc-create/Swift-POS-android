@@ -163,6 +163,9 @@ interface SwiftPosDao {
     @Query("SELECT * FROM sync_queue ORDER BY createdAtMs ASC")
     suspend fun getSyncQueueOnce(): List<SyncQueueEntity>
 
+    @Query("SELECT * FROM sync_queue WHERE queueKey = :queueKey LIMIT 1")
+    suspend fun getSyncQueueItem(queueKey: String): SyncQueueEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun enqueueSync(item: SyncQueueEntity)
 

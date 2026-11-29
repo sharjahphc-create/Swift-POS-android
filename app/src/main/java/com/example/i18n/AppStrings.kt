@@ -151,6 +151,30 @@ data class CashMovementStrings(
 )
 
 @Immutable
+data class BatchAddStrings(
+    val perishableLabel: String,
+    val perishableHelper: String,
+    val nonPerishableNote: String,
+    val addStockTitle: String,
+    val addStockButton: String,
+    val selectProductPrompt: String,
+    val expiryDateRequiredError: String,
+    val monthYearShortcutLabel: String,
+    val monthYearPickerTitle: String,
+    val monthYearUsesLastDayHint: String,
+    val expiryWarningPastTitle: String,
+    val expiryWarningEarlierTitle: String,
+    val expiryWarningConfirmCheckbox: String,
+    val costPerUnitOptionalLabel: String,
+    val lastAddedQtyHint: String,
+    val editBatchTitle: String,
+    val editBatchAction: String,
+    val batchQuantityLabel: String,
+    val requireApprovalStockAdjust: String,
+    val approvalActionLostWarning: String
+)
+
+@Immutable
 data class AppStrings(
     val appTitle: String,
     val pinTitle: String,
@@ -392,7 +416,8 @@ data class AppStrings(
     val auditFilterApprovals: String,
     val expenseStrings: ExpenseStrings,
     val supplierStrings: SupplierPurchaseStrings,
-    val cashMovementStrings: CashMovementStrings
+    val cashMovementStrings: CashMovementStrings,
+    val batchAddStrings: BatchAddStrings
 ) {
     val expensesTitle: String get() = expenseStrings.expensesTitle
     val addExpense: String get() = expenseStrings.addExpense
@@ -462,6 +487,27 @@ data class AppStrings(
     val recordCashOutButton: String get() = cashMovementStrings.recordCashOutButton
     val auditFilterCashMovements: String get() = cashMovementStrings.auditFilterCashMovements
     val cashMovementsCountLabel: String get() = cashMovementStrings.cashMovementsCountLabel
+
+    val perishableLabel: String get() = batchAddStrings.perishableLabel
+    val perishableHelper: String get() = batchAddStrings.perishableHelper
+    val nonPerishableNote: String get() = batchAddStrings.nonPerishableNote
+    val addStockTitle: String get() = batchAddStrings.addStockTitle
+    val addStockButton: String get() = batchAddStrings.addStockButton
+    val selectProductPrompt: String get() = batchAddStrings.selectProductPrompt
+    val expiryDateRequiredError: String get() = batchAddStrings.expiryDateRequiredError
+    val monthYearShortcutLabel: String get() = batchAddStrings.monthYearShortcutLabel
+    val monthYearPickerTitle: String get() = batchAddStrings.monthYearPickerTitle
+    val monthYearUsesLastDayHint: String get() = batchAddStrings.monthYearUsesLastDayHint
+    val expiryWarningPastTitle: String get() = batchAddStrings.expiryWarningPastTitle
+    val expiryWarningEarlierTitle: String get() = batchAddStrings.expiryWarningEarlierTitle
+    val expiryWarningConfirmCheckbox: String get() = batchAddStrings.expiryWarningConfirmCheckbox
+    val costPerUnitOptionalLabel: String get() = batchAddStrings.costPerUnitOptionalLabel
+    val lastAddedQtyHint: String get() = batchAddStrings.lastAddedQtyHint
+    val editBatchTitle: String get() = batchAddStrings.editBatchTitle
+    val editBatchAction: String get() = batchAddStrings.editBatchAction
+    val batchQuantityLabel: String get() = batchAddStrings.batchQuantityLabel
+    val requireApprovalStockAdjust: String get() = batchAddStrings.requireApprovalStockAdjust
+    val approvalActionLostWarning: String get() = batchAddStrings.approvalActionLostWarning
 }
 
 object Translations {
@@ -783,6 +829,28 @@ object Translations {
             recordCashOutButton = "Record Cash Out",
             auditFilterCashMovements = "Cash Movements",
             cashMovementsCountLabel = "movements"
+        ),
+        batchAddStrings = BatchAddStrings(
+            perishableLabel = "Perishable",
+            perishableHelper = "Requires an expiry date when stock is added",
+            nonPerishableNote = "Non-perishable: uses a single batch with no expiry date",
+            addStockTitle = "Add Stock",
+            addStockButton = "Add Stock",
+            selectProductPrompt = "Scan barcode or search product",
+            expiryDateRequiredError = "Expiry date is required for perishable products",
+            monthYearShortcutLabel = "Month / Year",
+            monthYearPickerTitle = "Select Expiry Month & Year",
+            monthYearUsesLastDayHint = "Uses the last day of the selected month",
+            expiryWarningPastTitle = "Warning: Expiry date is already in the past",
+            expiryWarningEarlierTitle = "Warning: Expiry date is earlier than an existing batch",
+            expiryWarningConfirmCheckbox = "I checked this expiry date and want to continue",
+            costPerUnitOptionalLabel = "Cost per unit (optional)",
+            lastAddedQtyHint = "Last added qty",
+            editBatchTitle = "Edit Batch",
+            editBatchAction = "Edit",
+            batchQuantityLabel = "Batch Quantity",
+            requireApprovalStockAdjust = "Require approval for stock & batch adjustments",
+            approvalActionLostWarning = "Approval succeeded but the action was lost, please retry"
         )
     )
 
@@ -1096,6 +1164,28 @@ object Translations {
             recordCashOutButton = "تسجيل سحب نقدي",
             auditFilterCashMovements = "حركات النقد",
             cashMovementsCountLabel = "حركات"
+        ),
+        batchAddStrings = BatchAddStrings(
+            perishableLabel = "قابل للتلف",
+            perishableHelper = "يتطلب تاريخ انتهاء صلاحية عند إضافة المخزون",
+            nonPerishableNote = "غير قابل للتلف: يستخدم دفعة واحدة بدون تاريخ صلاحية",
+            addStockTitle = "إضافة مخزون",
+            addStockButton = "إضافة مخزون",
+            selectProductPrompt = "امسح الباركود أو ابحث عن منتج",
+            expiryDateRequiredError = "تاريخ الصلاحية مطلوب للمنتجات القابلة للتلف",
+            monthYearShortcutLabel = "الشهر / السنة",
+            monthYearPickerTitle = "اختر شهر وسنة الانتهاء",
+            monthYearUsesLastDayHint = "يستخدم آخر يوم في الشهر المختار",
+            expiryWarningPastTitle = "تحذير: تاريخ الصلاحية منتهٍ بالفعل",
+            expiryWarningEarlierTitle = "تحذير: تاريخ الصلاحية أقدم من دفعة حالية",
+            expiryWarningConfirmCheckbox = "تحققت من تاريخ الصلاحية وأريد المتابعة",
+            costPerUnitOptionalLabel = "التكلفة للوحدة (اختياري)",
+            lastAddedQtyHint = "آخر كمية مضافة",
+            editBatchTitle = "تعديل الدفعة",
+            editBatchAction = "تعديل",
+            batchQuantityLabel = "كمية الدفعة",
+            requireApprovalStockAdjust = "طلب الموافقة عند تعديل المخزون والدفعات",
+            approvalActionLostWarning = "تمت الموافقة لكن الإجراء فُقد، يرجى المحاولة مجدداً"
         )
     )
 
@@ -1351,6 +1441,28 @@ object Translations {
             recordCashOutButton = "Itala ang Cash Out",
             auditFilterCashMovements = "Cash Movements",
             cashMovementsCountLabel = "galaw"
+        ),
+        batchAddStrings = BatchAddStrings(
+            perishableLabel = "Madaling Masira (Perishable)",
+            perishableHelper = "Kailangan ng expiry date kapag nagdadagdag ng stock",
+            nonPerishableNote = "Hindi madaling masira: isang batch lang na walang expiry date",
+            addStockTitle = "Magdagdag ng Stock",
+            addStockButton = "Magdagdag ng Stock",
+            selectProductPrompt = "I-scan ang barcode o maghanap ng produkto",
+            expiryDateRequiredError = "Kailangan ng expiry date para sa mga produktong madaling masira",
+            monthYearShortcutLabel = "Buwan / Taon",
+            monthYearPickerTitle = "Pumili ng Buwan at Taon ng Expiry",
+            monthYearUsesLastDayHint = "Gagamitin ang huling araw ng napiling buwan",
+            expiryWarningPastTitle = "Babala: Lumipas na ang expiry date",
+            expiryWarningEarlierTitle = "Babala: Mas maaga ang expiry date kaysa sa kasalukuyang batch",
+            expiryWarningConfirmCheckbox = "Nasuri ko ang expiry date at nais kong magpatuloy",
+            costPerUnitOptionalLabel = "Halaga bawat yunit (opsyonal)",
+            lastAddedQtyHint = "Huling idinagdag na dami",
+            editBatchTitle = "I-edit ang Batch",
+            editBatchAction = "I-edit",
+            batchQuantityLabel = "Dami ng Batch",
+            requireApprovalStockAdjust = "Kailangan ng approval sa pag-adjust ng stock at batch",
+            approvalActionLostWarning = "Naaprubahan ngunit nawala ang aksyon, pakisubukang muli"
         )
     )
 
@@ -1600,6 +1712,28 @@ object Translations {
             recordCashOutButton = "कैश आउट दर्ज करें",
             auditFilterCashMovements = "कैश मूवमेंट्स",
             cashMovementsCountLabel = "एंट्री"
+        ),
+        batchAddStrings = BatchAddStrings(
+            perishableLabel = "खराब होने वाला (Perishable)",
+            perishableHelper = "स्टॉक जोड़ते समय समाप्ति तिथि आवश्यक है",
+            nonPerishableNote = "गैर-खराब उत्पाद: बिना समाप्ति तिथि वाला एक ही बैच उपयोग होता है",
+            addStockTitle = "स्टॉक जोड़ें",
+            addStockButton = "स्टॉक जोड़ें",
+            selectProductPrompt = "बारकोड स्कैन करें या उत्पाद खोजें",
+            expiryDateRequiredError = "खराब होने वाले उत्पादों के लिए समाप्ति तिथि आवश्यक है",
+            monthYearShortcutLabel = "महीना / वर्ष",
+            monthYearPickerTitle = "समाप्ति का महीना और वर्ष चुनें",
+            monthYearUsesLastDayHint = "चुने गए महीने का अंतिम दिन उपयोग होता है",
+            expiryWarningPastTitle = "चेतावनी: समाप्ति तिथि पहले ही बीत चुकी है",
+            expiryWarningEarlierTitle = "चेतावनी: समाप्ति तिथि मौजूदा बैच से पहले की है",
+            expiryWarningConfirmCheckbox = "मैंने समाप्ति तिथि जांच ली है और आगे बढ़ना चाहता हूँ",
+            costPerUnitOptionalLabel = "प्रति यूनिट लागत (वैकल्पिक)",
+            lastAddedQtyHint = "अंतिम जोड़ी गई मात्रा",
+            editBatchTitle = "बैच संपादित करें",
+            editBatchAction = "संपादित करें",
+            batchQuantityLabel = "बैच मात्रा",
+            requireApprovalStockAdjust = "स्टॉक और बैच बदलाव के लिए मंजूरी आवश्यक",
+            approvalActionLostWarning = "मंजूरी मिल गई लेकिन कार्रवाई खो गई, कृपया पुनः प्रयास करें"
         )
     )
 
@@ -1850,6 +1984,28 @@ object Translations {
             recordCashOutButton = "کیش آؤٹ درج کریں",
             auditFilterCashMovements = "نقد حرکات",
             cashMovementsCountLabel = "حرکات"
+        ),
+        batchAddStrings = BatchAddStrings(
+            perishableLabel = "جلد خراب ہونے والی شے",
+            perishableHelper = "اسٹاک شامل کرتے وقت میعاد ختم ہونے کی تاریخ درکار ہے",
+            nonPerishableNote = "غیر خراب شے: بغیر میعاد تاریخ کے ایک ہی بیچ استعمال ہوتا ہے",
+            addStockTitle = "اسٹاک شامل کریں",
+            addStockButton = "اسٹاک شامل کریں",
+            selectProductPrompt = "بارکوڈ اسکین کریں یا پروڈکٹ تلاش کریں",
+            expiryDateRequiredError = "جلد خراب ہونے والی اشیاء کے لیے میعاد کی تاریخ ضروری ہے",
+            monthYearShortcutLabel = "مہینہ / سال",
+            monthYearPickerTitle = "میعاد کا مہینہ اور سال منتخب کریں",
+            monthYearUsesLastDayHint = "منتخب مہینے کا آخری دن استعمال ہوتا ہے",
+            expiryWarningPastTitle = "انتباہ: میعاد کی تاریخ گزر چکی ہے",
+            expiryWarningEarlierTitle = "انتباہ: میعاد کی تاریخ موجودہ بیچ سے پہلے کی ہے",
+            expiryWarningConfirmCheckbox = "میں نے تاریخ چیک کر لی ہے اور آگے بڑھنا چاہتا ہوں",
+            costPerUnitOptionalLabel = "فی یونٹ لاگت (اختیاری)",
+            lastAddedQtyHint = "آخری شامل مقدار",
+            editBatchTitle = "بیچ میں ترمیم کریں",
+            editBatchAction = "ترمیم",
+            batchQuantityLabel = "بیچ کی مقدار",
+            requireApprovalStockAdjust = "اسٹاک اور بیچ تبدیلی کے لیے منظوری درکار ہے",
+            approvalActionLostWarning = "منظوری مل گئی لیکن کارروائی ضائع ہو گئی، براہ کرم دوبارہ کوشش کریں"
         )
     )
 }

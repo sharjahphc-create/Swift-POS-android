@@ -11,7 +11,8 @@ enum class ManagerApprovalAction {
     DISCOUNT,
     PRICE_OVERRIDE,
     PRODUCT_DELETE,
-    CASH_OUT
+    CASH_OUT,
+    STOCK_ADJUST
 }
 
 data class PendingManagerApproval(
@@ -81,6 +82,7 @@ object ManagerApprovalPolicy {
                 val limit = settings.approvalCashOutLimit.coerceAtLeast(0.0)
                 settings.requireApprovalCashOut && cashOutAmount > limit + EPSILON
             }
+            ManagerApprovalAction.STOCK_ADJUST -> settings.requireApprovalStockAdjust
         }
     }
 }

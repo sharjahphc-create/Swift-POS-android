@@ -463,7 +463,7 @@ class ExpensesTest {
         assertTrue(merged.expenses.any { it.id == "exp_remote_only" })
 
         // Applying merged snapshot to repository persists merged rows and deletes tombstoned ones
-        repo.saveExpense(ExpenseEntity("exp_deleted_remote", "Supplies", 45.0, "Local copy", t0, "Cash", t0))
+        repo.saveExpense(ExpenseEntity("exp_deleted_remote", "Supplies", 45.0, "Local copy", t0, "Cash", t0), nowMs = t0)
         repo.applyMergedDriveSnapshot(merged, nowMs = t0 + 12_000L)
         assertNull(db.dao().getExpenseById("exp_deleted_remote"))
         assertEquals(1150.0, db.dao().getExpenseById("exp_shared")!!.amount, 0.0001)

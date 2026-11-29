@@ -40,6 +40,7 @@ data class ProductEntity(
     val minStock: Double,
     val unit: String,
     val expiryDateEpochMs: Long? = null,
+    val isPerishable: Boolean = false,
     val updatedAtMs: Long = System.currentTimeMillis(),
     val photoBase64: String? = null,
     val openingStock: Double = stock
@@ -182,7 +183,8 @@ data class StoreSettingsEntity(
     val requireApprovalPriceOverride: Boolean = false,
     val requireApprovalProductDelete: Boolean = false,
     val requireApprovalCashOut: Boolean = true,
-    val approvalCashOutLimit: Double = 100.0
+    val approvalCashOutLimit: Double = 100.0,
+    val requireApprovalStockAdjust: Boolean = false
 )
 
 @Entity(tableName = "sync_queue")

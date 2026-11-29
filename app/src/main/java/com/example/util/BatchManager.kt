@@ -10,12 +10,22 @@ import com.example.data.model.ExpiryMarkdownEngine
 import com.example.data.model.PosCalculations
 import com.example.data.model.SaleLineItem
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToLong
+
+data class ExpiryDateWarning(
+    val isPast: Boolean = false,
+    val isEarlierThanExisting: Boolean = false,
+    val existingLaterExpiryMs: Long? = null
+) {
+    val hasWarning: Boolean get() = isPast || isEarlierThanExisting
+}
 
 /**
  * Pure domain logic for product batch management:
@@ -41,6 +51,62 @@ object BatchManager {
         if (a == null && b == null) return true
         if (a == null || b == null) return false
         return expiryDayKey(a) == expiryDayKey(b)
+    }
+
+    /**
+     * Converts a Month / Year shortcut (1-based month: 1 = Jan .. 12 = Dec) to the last calendar
+     * day of that month at 12:00:00 UTC so the formatted yyyy-MM-dd date is identical across
+     * common timezones and handles leap years accurately (e.g. Feb 2028 -> 2028-02-29).
+     */
+    fun lastDayOfMonthEpochMs(year: Int, month1Based: Int): Long {
+        val safeMonth = month1Based.coerceIn(1, 12)
+        val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+            clear()
+            set(Calendar.YEAR, year)
+            set(Calendar.MONTH, safeMonth - 1)
+            set(Calendar.DAY_OF_MONTH, 1)
+            val lastDay = getActualMaximum(Calendar.DAY_OF_MONTH)
+            set(Calendar.DAY_OF_MONTH, lastDay)
+            set(Calendar.HOUR_OF_DAY, 12)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        return cal.timeInMillis
+    }
+
+    /**
+     * Evaluates whether a proposed expiry date is already in the past or earlier than an existing
+     * active batch of the same product. Used to prompt confirmation (warning, not a hard block).
+     */
+    fun evaluateExpiryWarning(
+        newExpiryMs: Long?,
+        existingBatches: List<BatchEntity>,
+        nowMs: Long = System.currentTimeMillis(),
+        excludeBatchId: String? = null
+    ): ExpiryDateWarning {
+        if (newExpiryMs == null) return ExpiryDateWarning()
+        val newKey = expiryDayKey(newExpiryMs) ?: return ExpiryDateWarning()
+        val todayKey = expiryDayKey(nowMs) ?: ""
+        val isPast = newKey < todayKey
+
+        val activeWithDates = existingBatches.filter { batch ->
+            batch.id != excludeBatchId &&
+                batch.quantity > EPSILON &&
+                batch.expiryDateEpochMs != null
+        }
+        val laterBatch = activeWithDates
+            .filter { batch ->
+                val existingKey = expiryDayKey(batch.expiryDateEpochMs)
+                existingKey != null && newKey < existingKey
+            }
+            .maxByOrNull { it.expiryDateEpochMs ?: Long.MIN_VALUE }
+
+        return ExpiryDateWarning(
+            isPast = isPast,
+            isEarlierThanExisting = laterBatch != null,
+            existingLaterExpiryMs = laterBatch?.expiryDateEpochMs
+        )
     }
 
     /**

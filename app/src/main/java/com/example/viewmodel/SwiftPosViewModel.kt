@@ -128,6 +128,33 @@ class SwiftPosViewModel(
     private var pendingApprovalActionBlock: ((StaffEntity?) -> Unit)? = null
     private var lastApprovedDiscountApproverName: String? = null
 
+    private val lastAddedQtyPrefs = appCtx?.getSharedPreferences("swiftpos_last_added_qty", Context.MODE_PRIVATE)
+    private val _lastAddedQtyByProduct = MutableStateFlow<Map<String, Double>>(
+        buildMap {
+            lastAddedQtyPrefs?.all?.forEach { (k, v) ->
+                val parsed = when (v) {
+                    is Float -> v.toDouble()
+                    is Double -> v
+                    is String -> v.toDoubleOrNull()
+                    else -> null
+                }
+                if (parsed != null && parsed > BatchManager.EPSILON) {
+                    put(k, parsed)
+                }
+            }
+        }
+    )
+    val lastAddedQtyByProduct: StateFlow<Map<String, Double>> = _lastAddedQtyByProduct.asStateFlow()
+
+    fun rememberLastAddedQuantity(productId: String, qty: Double) {
+        val clean = BatchManager.roundQty(qty)
+        if (productId.isBlank() || clean <= BatchManager.EPSILON) return
+        _lastAddedQtyByProduct.value = _lastAddedQtyByProduct.value + (productId to clean)
+        lastAddedQtyPrefs?.edit()?.putString(productId, clean.toString())?.apply()
+    }
+
+    fun getLastAddedQuantity(productId: String): Double? = _lastAddedQtyByProduct.value[productId]
+
     private val _driveSession = MutableStateFlow(DriveSession())
     val driveSession: StateFlow<DriveSession> = _driveSession.asStateFlow()
 
@@ -382,6 +409,11 @@ class SwiftPosViewModel(
                         if (req.notifyUserOnComplete) {
                             emitMessage("Synced to Google Drive (${GoogleDriveSyncRepository.SYNC_FOLDER_NAME})")
                         }
+                        if (outcome.needsFollowUpSync) {
+                            syncTriggerChannel.trySend(
+                                DriveSyncRequest(reason = "Follow-up sync for preserved local changes")
+                            )
+                        }
                     }.onFailure { err ->
                         Log.w("SwiftPosVM", "Google Drive sync error (${req.reason}): ${err.message}")
                         _syncError.value = err.localizedMessage ?: "Google Drive sync failed"
@@ -628,6 +660,7 @@ class SwiftPosViewModel(
         onResult: (ManagerApprovalAttemptResult) -> Unit
     ) {
         val pending = _pendingManagerApproval.value ?: return
+        val capturedBlock = pendingApprovalActionBlock
         viewModelScope.launch {
             val currentLockout = lockoutManager?.currentState() ?: LoginLockoutState()
             _loginLockoutState.value = currentLockout
@@ -661,11 +694,13 @@ class SwiftPosViewModel(
                     cashierName = pending.requesterName,
                     approverName = approver.name
                 )
-                val block = pendingApprovalActionBlock
                 _pendingManagerApproval.value = null
                 pendingApprovalActionBlock = null
-                block?.invoke(approver)
-                triggerImmediateDriveSync("Manager approval granted")
+                if (capturedBlock != null) {
+                    capturedBlock.invoke(approver)
+                } else {
+                    emitMessage("Approval succeeded but the action was lost, please retry", isWarning = true)
+                }
                 onResult(ManagerApprovalAttemptResult.Approved(approver))
             } else {
                 val nextLockout = lockoutManager?.recordFailedAttempt() ?: LoginLockoutState()
@@ -1300,9 +1335,8 @@ class SwiftPosViewModel(
         viewModelScope.launch {
             val existing = products.value.firstOrNull { it.id == product.id }
                 ?: repository.getProductByIdOnce(product.id)
-            val isPriceOverride = existing != null && abs(existing.price - product.price) > 0.005
-            if (isPriceOverride) {
-                val prev = existing!!
+            if (existing != null && abs(existing.price - product.price) > 0.005) {
+                val prev = existing
                 runWithManagerApproval(
                     action = ManagerApprovalAction.PRICE_OVERRIDE,
                     entityId = product.id,
@@ -1363,6 +1397,80 @@ class SwiftPosViewModel(
         }
     }
 
+    fun addStockBatch(
+        productId: String,
+        quantity: Double,
+        expiryDateEpochMs: Long?,
+        costPerUnit: Double? = null,
+        reason: String = "Add stock",
+        onComplete: ((Result<ProductEntity>) -> Unit)? = null
+    ) {
+        val staff = _currentStaff.value?.name ?: "Admin"
+        viewModelScope.launch {
+            val res = repository.addStockToBatch(
+                productId = productId,
+                quantity = quantity,
+                expiryDateEpochMs = expiryDateEpochMs,
+                costPerUnit = costPerUnit,
+                reason = reason.ifBlank { "Add stock" },
+                staffName = staff
+            )
+            res.onSuccess { p ->
+                rememberLastAddedQuantity(productId, quantity)
+                triggerImmediateDriveSync("Stock added: ${p.name}")
+                emitMessage("Added ${com.example.util.SmsHelper.formatQuantity(quantity)} ${p.unit} to ${p.name} (stock: ${com.example.util.SmsHelper.formatQuantity(p.stock)})")
+            }.onFailure { err ->
+                emitMessage(err.message ?: "Add stock failed", isWarning = true)
+            }
+            onComplete?.invoke(res)
+        }
+    }
+
+    fun editBatch(
+        batchId: String,
+        newQuantity: Double,
+        newExpiryDateEpochMs: Long?,
+        reason: String,
+        onComplete: ((Result<ProductEntity>) -> Unit)? = null
+    ) {
+        val staff = _currentStaff.value?.name ?: "Admin"
+        val existingBatch = batches.value.firstOrNull { it.id == batchId }
+        val product = existingBatch?.let { b -> products.value.firstOrNull { it.id == b.productId } }
+        val delta = existingBatch?.let { BatchManager.roundQty(newQuantity - it.quantity) }
+        val prodLabel = product?.name ?: batchId
+        val unitLabel = product?.unit ?: ""
+        val oldQtyStr = existingBatch?.let { com.example.util.SmsHelper.formatQuantity(it.quantity) } ?: "?"
+        val newQtyStr = com.example.util.SmsHelper.formatQuantity(newQuantity)
+        val oldExpStr = BatchManager.expiryDayKey(existingBatch?.expiryDateEpochMs) ?: "None"
+        val newExpStr = BatchManager.expiryDayKey(newExpiryDateEpochMs) ?: "None"
+
+        runWithManagerApproval(
+            action = ManagerApprovalAction.STOCK_ADJUST,
+            entityId = product?.id ?: batchId,
+            summary = "Edit Batch: $prodLabel",
+            details = "Qty $oldQtyStr -> $newQtyStr $unitLabel • Expiry $oldExpStr -> $newExpStr • ${reason.ifBlank { "Edit batch" }}",
+            amountDelta = delta
+        ) { approver ->
+            viewModelScope.launch {
+                val res = repository.editBatch(
+                    batchId = batchId,
+                    newQuantity = newQuantity,
+                    newExpiryDateEpochMs = newExpiryDateEpochMs,
+                    reason = reason,
+                    staffName = staff,
+                    approverName = approver?.name
+                )
+                res.onSuccess { p ->
+                    triggerImmediateDriveSync("Batch updated: ${p.name}")
+                    emitMessage("Updated ${p.name} batch (stock: ${com.example.util.SmsHelper.formatQuantity(p.stock)} ${p.unit})")
+                }.onFailure { err ->
+                    emitMessage(err.message ?: "Batch update failed", isWarning = true)
+                }
+                onComplete?.invoke(res)
+            }
+        }
+    }
+
     fun adjustStock(
         productId: String,
         delta: Double,
@@ -1371,20 +1479,34 @@ class SwiftPosViewModel(
         costPerUnit: Double? = null
     ) {
         val staff = _currentStaff.value?.name ?: "Admin"
-        viewModelScope.launch {
-            val res = repository.adjustStock(
-                productId = productId,
-                delta = delta,
-                reason = reason,
-                staffName = staff,
-                expiryDateEpochMs = expiryDateEpochMs,
-                costPerUnit = costPerUnit
-            )
-            res.onSuccess { p ->
-                triggerImmediateDriveSync("Stock updated: ${p.name}")
-                emitMessage("Updated ${p.name} stock to ${com.example.util.SmsHelper.formatQuantity(p.stock)} ${p.unit}")
-            }.onFailure { err ->
-                emitMessage(err.message ?: "Stock update failed", isWarning = true)
+        val prod = products.value.firstOrNull { it.id == productId }
+        val deltaPrefix = if (delta >= 0) "+" else ""
+        runWithManagerApproval(
+            action = ManagerApprovalAction.STOCK_ADJUST,
+            entityId = productId,
+            summary = "Stock Adjust: ${prod?.name ?: productId}",
+            details = "$deltaPrefix${com.example.util.SmsHelper.formatQuantity(delta)} ${prod?.unit ?: ""} • ${reason.ifBlank { "Manual Adjustment" }}",
+            amountDelta = delta
+        ) { approver ->
+            viewModelScope.launch {
+                val res = repository.adjustStock(
+                    productId = productId,
+                    delta = delta,
+                    reason = reason,
+                    staffName = staff,
+                    expiryDateEpochMs = expiryDateEpochMs,
+                    costPerUnit = costPerUnit,
+                    approverName = approver?.name
+                )
+                res.onSuccess { p ->
+                    if (delta > BatchManager.EPSILON) {
+                        rememberLastAddedQuantity(productId, delta)
+                    }
+                    triggerImmediateDriveSync("Stock updated: ${p.name}")
+                    emitMessage("Updated ${p.name} stock to ${com.example.util.SmsHelper.formatQuantity(p.stock)} ${p.unit}")
+                }.onFailure { err ->
+                    emitMessage(err.message ?: "Stock update failed", isWarning = true)
+                }
             }
         }
     }
@@ -1762,6 +1884,11 @@ class SwiftPosViewModel(
                 notes = notes
             )
             res.onSuccess { saved ->
+                items.forEach { line ->
+                    if (line.quantity > BatchManager.EPSILON) {
+                        rememberLastAddedQuantity(line.productId, line.quantity)
+                    }
+                }
                 triggerImmediateDriveSync("Stock received: ${saved.invoiceNumber}")
                 emitMessage("Stock received & weighted average cost updated (#${saved.invoiceNumber})")
             }.onFailure { err ->

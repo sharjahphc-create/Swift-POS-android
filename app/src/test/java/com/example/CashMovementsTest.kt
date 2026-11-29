@@ -537,7 +537,7 @@ class CashMovementsTest {
     @Test
     fun driveSync_mergesCashMovementsAppendOnly_andStaysCompatibleWithV13() = runTest {
         val t0 = baseClockMs
-        assertEquals(14, GoogleDriveSyncRepository.CURRENT_SCHEMA_VERSION)
+        assertTrue(GoogleDriveSyncRepository.CURRENT_SCHEMA_VERSION >= 14)
 
         val mvA = CashMovementEntity(
             id = "cm_phone_a",
@@ -581,7 +581,7 @@ class CashMovementsTest {
         )
 
         val serializedB = GoogleDriveSyncRepository.serializeSnapshot(phoneBSnap)
-        assertTrue(serializedB.contains("\"schemaVersion\":14"))
+        assertTrue(serializedB.contains("\"schemaVersion\":${GoogleDriveSyncRepository.CURRENT_SCHEMA_VERSION}"))
         assertTrue(serializedB.contains("\"cashMovements\""))
         assertTrue(serializedB.contains("\"approvalCashOutLimit\":200"))
 
@@ -592,7 +592,7 @@ class CashMovementsTest {
         assertEquals(200.0, parsedB.storeSettings!!.approvalCashOutLimit, 0.0001)
 
         val merged = GoogleDriveSyncRepository.mergeSnapshots(phoneASnap, parsedB, nowMs = t0 + 12_000L)
-        assertEquals(14, merged.schemaVersion)
+        assertEquals(GoogleDriveSyncRepository.CURRENT_SCHEMA_VERSION, merged.schemaVersion)
         assertEquals(2, merged.cashMovements.size)
         assertTrue(merged.cashMovements.any { it.id == "cm_phone_a" })
         assertTrue(merged.cashMovements.any { it.id == "cm_phone_b" })
@@ -627,7 +627,7 @@ class CashMovementsTest {
         assertEquals(100.0, parsedV13.storeSettings.approvalCashOutLimit, 0.0001)
 
         val mergedWithLegacy = GoogleDriveSyncRepository.mergeSnapshots(phoneASnap, parsedV13, nowMs = t0 + 15_000L)
-        assertEquals(14, mergedWithLegacy.schemaVersion)
+        assertEquals(GoogleDriveSyncRepository.CURRENT_SCHEMA_VERSION, mergedWithLegacy.schemaVersion)
         assertEquals(1, mergedWithLegacy.cashMovements.size)
     }
 

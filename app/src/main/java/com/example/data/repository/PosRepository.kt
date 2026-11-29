@@ -415,6 +415,7 @@ class PosRepository(
             abs(existing.minStock - product.minStock) > 0.0001 ||
             existing.unit != product.unit ||
             existing.expiryDateEpochMs != product.expiryDateEpochMs ||
+            existing.isPerishable != product.isPerishable ||
             existing.photoBase64 != product.photoBase64
 
         val desiredStock = product.stock.coerceAtLeast(0.0)
@@ -551,18 +552,24 @@ class PosRepository(
         quantity: Double,
         expiryDateEpochMs: Long?,
         costPerUnit: Double? = null,
-        reason: String = "Stock Delivery",
+        reason: String = "Add stock",
         staffName: String = "Admin"
     ): Result<ProductEntity> {
         if (quantity <= BatchManager.EPSILON) {
             return Result.failure(IllegalArgumentException("Quantity must be greater than zero"))
         }
+        val existing = dao.getProductById(productId)
+            ?: return Result.failure(IllegalArgumentException("Product not found"))
+        if (existing.isPerishable && expiryDateEpochMs == null) {
+            return Result.failure(IllegalArgumentException("Expiry date is required for perishable products"))
+        }
+        val effectiveExpiry = if (existing.isPerishable) expiryDateEpochMs else null
         return adjustStock(
             productId = productId,
             delta = quantity,
-            reason = reason,
+            reason = reason.ifBlank { "Add stock" },
             staffName = staffName,
-            expiryDateEpochMs = expiryDateEpochMs,
+            expiryDateEpochMs = effectiveExpiry,
             costPerUnit = costPerUnit
         )
     }
@@ -573,10 +580,14 @@ class PosRepository(
         reason: String,
         staffName: String,
         expiryDateEpochMs: Long? = null,
-        costPerUnit: Double? = null
+        costPerUnit: Double? = null,
+        approverName: String? = null
     ): Result<ProductEntity> {
         val existing = dao.getProductById(productId)
             ?: return Result.failure(IllegalArgumentException("Product not found"))
+        if (delta > BatchManager.EPSILON && existing.isPerishable && expiryDateEpochMs == null) {
+            return Result.failure(IllegalArgumentException("Expiry date is required for perishable products"))
+        }
         val cleanReason = reason.ifBlank { "Manual Adjustment" }
         val now = System.currentTimeMillis()
         if (delta > BatchManager.EPSILON) {
@@ -621,7 +632,103 @@ class PosRepository(
             summary = "Stock Adjust: ${refreshed.name} ($deltaPrefix${String.format(Locale.US, "%.2f", delta)} ${refreshed.unit})",
             details = "$cleanReason • Stock ${String.format(Locale.US, "%.2f", existing.stock)} -> ${String.format(Locale.US, "%.2f", newStock)}",
             amountDelta = delta,
-            cashierName = staffName
+            cashierName = staffName,
+            approverName = approverName
+        )
+        return Result.success(refreshed)
+    }
+
+    /**
+     * Edits an existing batch's quantity and/or expiry date, merges if another batch already
+     * shares the new expiry date, recomputes product stock & earliest expiry, and writes both
+     * StockLogEntity and AuditLogEntity entries.
+     */
+    suspend fun editBatch(
+        batchId: String,
+        newQuantity: Double,
+        newExpiryDateEpochMs: Long?,
+        reason: String,
+        staffName: String,
+        approverName: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Result<ProductEntity> {
+        val batch = dao.getBatchById(batchId)
+            ?: return Result.failure(IllegalArgumentException("Batch not found"))
+        val product = dao.getProductById(batch.productId)
+            ?: return Result.failure(IllegalArgumentException("Product not found"))
+        if (newQuantity.isNaN() || newQuantity.isInfinite() || newQuantity < 0.0) {
+            return Result.failure(IllegalArgumentException("Quantity cannot be negative"))
+        }
+        if (product.isPerishable && newExpiryDateEpochMs == null) {
+            return Result.failure(IllegalArgumentException("Expiry date is required for perishable products"))
+        }
+        val effectiveExpiry = if (product.isPerishable) newExpiryDateEpochMs else null
+        val cleanNewQty = BatchManager.roundQty(newQuantity.coerceAtLeast(0.0))
+        val delta = StockLedger.roundStock(cleanNewQty - batch.quantity)
+        val cleanReason = reason.trim().ifBlank { "Edit batch" }.take(120)
+
+        val siblingMatch = dao.getBatchesForProductOnce(product.id)
+            .firstOrNull { other ->
+                other.id != batch.id && BatchManager.isSameExpiryDate(other.expiryDateEpochMs, effectiveExpiry)
+            }
+
+        if (cleanNewQty <= BatchManager.EPSILON) {
+            dao.deleteBatchById(batch.id)
+            enqueueChange("batches", batch.id, "DELETE")
+        } else if (siblingMatch != null) {
+            val mergedBatch = siblingMatch.copy(
+                quantity = BatchManager.roundQty(siblingMatch.quantity + cleanNewQty),
+                updatedAtMs = nowMs
+            )
+            dao.upsertBatch(mergedBatch)
+            enqueueChange("batches", mergedBatch.id, "UPSERT")
+            dao.deleteBatchById(batch.id)
+            enqueueChange("batches", batch.id, "DELETE")
+        } else {
+            val updatedBatch = batch.copy(
+                quantity = cleanNewQty,
+                expiryDateEpochMs = effectiveExpiry,
+                updatedAtMs = nowMs
+            )
+            dao.upsertBatch(updatedBatch)
+            enqueueChange("batches", updatedBatch.id, "UPSERT")
+        }
+
+        val projectedStock = StockLedger.computeStock(
+            product.openingStock,
+            dao.sumStockDeltasForProduct(product.id) + delta
+        )
+        val log = StockLogEntity(
+            id = "log_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+            productId = product.id,
+            productName = product.name,
+            delta = delta,
+            newStock = projectedStock,
+            reason = cleanReason,
+            staffName = staffName,
+            timestampMs = nowMs
+        )
+        dao.insertStockLog(log)
+        enqueueChange("stock_logs", log.id, "UPSERT")
+
+        val newStock = syncProductStockFromBatches(product.id, forceZeroWhenEmpty = true)
+        val refreshed = (dao.getProductById(product.id) ?: product.copy(stock = newStock)).copy(
+            updatedAtMs = nowMs
+        )
+        dao.upsertProduct(refreshed)
+        enqueueChange("products", refreshed.id, "UPSERT")
+
+        val oldExpStr = BatchManager.expiryDayKey(batch.expiryDateEpochMs) ?: "None"
+        val newExpStr = BatchManager.expiryDayKey(effectiveExpiry) ?: "None"
+        val deltaPrefix = if (delta >= 0) "+" else ""
+        logAuditEvent(
+            actionType = AuditActionType.STOCK_ADJUST,
+            entityId = refreshed.id,
+            summary = "Batch Edit: ${refreshed.name} ($deltaPrefix${String.format(Locale.US, "%.2f", delta)} ${refreshed.unit})",
+            details = "$cleanReason • Batch qty ${String.format(Locale.US, "%.2f", batch.quantity)} -> ${String.format(Locale.US, "%.2f", cleanNewQty)} • Expiry $oldExpStr -> $newExpStr",
+            amountDelta = delta,
+            cashierName = staffName,
+            approverName = approverName
         )
         return Result.success(refreshed)
     }
@@ -1393,8 +1500,10 @@ class PosRepository(
 
         // Verify all referenced products exist before mutating stock
         for (line in validItems) {
-            if (dao.getProductById(line.productId) == null) {
-                return Result.failure(IllegalArgumentException("Product not found: ${line.productName}"))
+            val prod = dao.getProductById(line.productId)
+                ?: return Result.failure(IllegalArgumentException("Product not found: ${line.productName}"))
+            if (prod.isPerishable && line.expiryDateEpochMs == null) {
+                return Result.failure(IllegalArgumentException("Expiry date is required for perishable product: ${prod.name}"))
             }
         }
 
@@ -1562,55 +1671,230 @@ class PosRepository(
         )
     }
 
+    /**
+     * Applies [merged] to local Room storage after re-reading CURRENT local rows and re-merging
+     * so concurrent local writes (e.g. a refund saved while a Drive sync was in flight) are never
+     * overwritten by stale snapshot copies.
+     *
+     * @return `true` if any current local row differed from [merged] and was preserved & re-enqueued
+     *         (caller should run a follow-up sync to upload the preserved local changes).
+     */
     suspend fun applyMergedDriveSnapshot(
         merged: DriveSnapshot,
         nowMs: Long = System.currentTimeMillis()
-    ) {
-        // Apply products + remove tombstoned products
-        if (merged.products.isNotEmpty()) {
-            dao.upsertProducts(merged.products)
+    ): Boolean {
+        // Re-read CURRENT local state before writing so in-flight local writes are never clobbered
+        val currentLocalProducts = dao.getAllProductsOnce().associateBy { it.id }
+        val currentLocalBatches = dao.getAllBatchesOnce().associateBy { it.id }
+        val currentLocalSales = dao.getAllSalesOnce().associateBy { it.id }
+        val currentLocalCreditPayments = dao.getAllCreditPaymentsOnce().associateBy { it.id }
+        val currentLocalCreditCustomers = dao.getAllCreditCustomersOnce().associateBy { it.customerKey }
+        val currentLocalShifts = dao.getAllShiftsOnce().associateBy { it.id }
+        val currentLocalAuditLogs = dao.getAllAuditLogsOnce().associateBy { it.id }
+        val currentLocalLoyaltyMembers = dao.getAllLoyaltyMembersOnce().associateBy { it.phoneKey }
+        val currentLocalStockLogs = dao.getAllStockLogsOnce().associateBy { it.id }
+        val currentLocalExpenses = dao.getAllExpensesOnce().associateBy { it.id }
+        val currentLocalSuppliers = dao.getAllSuppliersOnce().associateBy { it.id }
+        val currentLocalPurchases = dao.getAllPurchasesOnce().associateBy { it.id }
+        val currentLocalSupplierPayments = dao.getAllSupplierPaymentsOnce().associateBy { it.id }
+        val currentLocalCashMovements = dao.getAllCashMovementsOnce().associateBy { it.id }
+
+        var keptLocalChanges = false
+
+        // 1. Products: keep current local row if its updatedAtMs is newer (or missing and not tombstoned after local write)
+        val mergedProductsById = merged.products.associateBy { it.id }
+        val finalProducts = mutableListOf<ProductEntity>()
+        val finalProductIds = mutableSetOf<String>()
+        for (id in (currentLocalProducts.keys + mergedProductsById.keys)) {
+            val local = currentLocalProducts[id]
+            val incoming = mergedProductsById[id]
+            val tombstoneTs = merged.deletedProductIds[id]
+            val winner: ProductEntity? = when {
+                local != null && incoming != null -> {
+                    if (local.updatedAtMs > incoming.updatedAtMs) local else incoming
+                }
+                local != null -> {
+                    if (tombstoneTs != null && tombstoneTs >= local.updatedAtMs) null else local
+                }
+                else -> incoming
+            }
+            if (winner != null) {
+                finalProducts.add(winner)
+                finalProductIds.add(id)
+                if (local != null && winner == local && (incoming == null || winner != incoming)) {
+                    enqueueChange("products", id, "UPSERT")
+                    keptLocalChanges = true
+                }
+            }
         }
-        val activeProductIds = merged.products.map { it.id }.toSet()
+        if (finalProducts.isNotEmpty()) {
+            dao.upsertProducts(finalProducts)
+        }
         merged.deletedProductIds.keys.forEach { delId ->
-            if (delId !in activeProductIds) {
+            if (delId !in finalProductIds) {
                 dao.deleteBatchesForProduct(delId)
                 dao.deleteProductById(delId)
             }
         }
 
-        // Apply batches + remove tombstoned batches
-        if (merged.batches.isNotEmpty()) {
-            dao.upsertBatches(merged.batches)
+        // 2. Batches: keep current local row if its updatedAtMs is newer (or missing and not tombstoned after local write)
+        val mergedBatchesById = merged.batches.associateBy { it.id }
+        val finalBatches = mutableListOf<BatchEntity>()
+        val finalBatchIds = mutableSetOf<String>()
+        for (id in (currentLocalBatches.keys + mergedBatchesById.keys)) {
+            val local = currentLocalBatches[id]
+            val incoming = mergedBatchesById[id]
+            val tombstoneTs = merged.deletedBatchIds[id]
+            val winner: BatchEntity? = when {
+                local != null && incoming != null -> {
+                    if (local.updatedAtMs > incoming.updatedAtMs) local else incoming
+                }
+                local != null -> {
+                    if (tombstoneTs != null && tombstoneTs >= local.updatedAtMs) null else local
+                }
+                else -> incoming
+            }
+            if (winner != null) {
+                finalBatches.add(winner)
+                finalBatchIds.add(id)
+                if (local != null && winner == local && (incoming == null || winner != incoming)) {
+                    enqueueChange("batches", id, "UPSERT")
+                    keptLocalChanges = true
+                }
+            }
         }
-        val activeBatchIds = merged.batches.map { it.id }.toSet()
+        if (finalBatches.isNotEmpty()) {
+            dao.upsertBatches(finalBatches)
+        }
         merged.deletedBatchIds.keys.forEach { delBatchId ->
-            if (delBatchId !in activeBatchIds) {
+            if (delBatchId !in finalBatchIds) {
                 dao.deleteBatchById(delBatchId)
             }
         }
 
-        // Apply sales, stock logs, held orders, Utang 2.0, shifts & audit logs
-        if (merged.sales.isNotEmpty()) {
-            dao.upsertSales(merged.sales)
+        // 3. Sales: keep the more advanced sale using GoogleDriveSyncRepository.pickMostAdvancedSale
+        val mergedSalesById = merged.sales.associateBy { it.id }
+        val finalSales = mutableListOf<SaleEntity>()
+        for (id in (currentLocalSales.keys + mergedSalesById.keys)) {
+            val local = currentLocalSales[id]
+            val incoming = mergedSalesById[id]
+            val winner = when {
+                local != null && incoming != null -> GoogleDriveSyncRepository.pickMostAdvancedSale(local, incoming)
+                local != null -> local
+                else -> incoming!!
+            }
+            finalSales.add(winner)
+            if (incoming == null || winner != incoming) {
+                enqueueChange("sales", id, "UPSERT")
+                keptLocalChanges = true
+            }
         }
+        if (finalSales.isNotEmpty()) {
+            dao.upsertSales(finalSales)
+        }
+
+        // 4. Credit payments (append-only): keep current local row if missing from merged
+        val mergedCreditPaymentIds = merged.creditPayments.mapTo(mutableSetOf()) { it.id }
         if (merged.creditPayments.isNotEmpty()) {
             dao.upsertCreditPayments(merged.creditPayments)
         }
-        if (merged.creditCustomers.isNotEmpty()) {
-            dao.upsertCreditCustomers(merged.creditCustomers)
+        currentLocalCreditPayments.forEach { (id, _) ->
+            if (id !in mergedCreditPaymentIds) {
+                enqueueChange("credit_payments", id, "UPSERT")
+                keptLocalChanges = true
+            }
         }
-        if (merged.shifts.isNotEmpty()) {
-            dao.upsertShifts(merged.shifts)
+
+        // 5. Credit customers: keep current local row if newer or missing from merged
+        val mergedCreditCustomersByKey = merged.creditCustomers.associateBy { it.customerKey }
+        val finalCreditCustomers = mutableListOf<CreditCustomerEntity>()
+        for (key in (currentLocalCreditCustomers.keys + mergedCreditCustomersByKey.keys)) {
+            val local = currentLocalCreditCustomers[key]
+            val incoming = mergedCreditCustomersByKey[key]
+            val winner = when {
+                local != null && incoming != null -> if (local.updatedAtMs > incoming.updatedAtMs) local else incoming
+                local != null -> local
+                else -> incoming!!
+            }
+            finalCreditCustomers.add(winner)
+            if (local != null && winner == local && (incoming == null || winner != incoming)) {
+                enqueueChange("credit_customers", key, "UPSERT")
+                keptLocalChanges = true
+            }
         }
+        if (finalCreditCustomers.isNotEmpty()) {
+            dao.upsertCreditCustomers(finalCreditCustomers)
+        }
+
+        // 6. Shifts: keep current local row if newer/more advanced (CLOSED over OPEN) or missing from merged
+        fun pickNewerShift(local: ShiftEntity, incoming: ShiftEntity): ShiftEntity {
+            val localClosed = local.status == ShiftStatus.CLOSED.name
+            val incomingClosed = incoming.status == ShiftStatus.CLOSED.name
+            if (localClosed != incomingClosed) return if (localClosed) local else incoming
+            val localTs = local.closedAtMs ?: local.openedAtMs
+            val incomingTs = incoming.closedAtMs ?: incoming.openedAtMs
+            return if (localTs > incomingTs) local else incoming
+        }
+        val mergedShiftsById = merged.shifts.associateBy { it.id }
+        val finalShifts = mutableListOf<ShiftEntity>()
+        for (id in (currentLocalShifts.keys + mergedShiftsById.keys)) {
+            val local = currentLocalShifts[id]
+            val incoming = mergedShiftsById[id]
+            val winner = when {
+                local != null && incoming != null -> pickNewerShift(local, incoming)
+                local != null -> local
+                else -> incoming!!
+            }
+            finalShifts.add(winner)
+            if (local != null && winner == local && (incoming == null || winner != incoming)) {
+                enqueueChange("shifts", id, "UPSERT")
+                keptLocalChanges = true
+            }
+        }
+        if (finalShifts.isNotEmpty()) {
+            dao.upsertShifts(finalShifts)
+        }
+
+        // 7. Audit logs (append-only): preserve any local audit log missing from merged
+        val mergedAuditIds = merged.auditLogs.mapTo(mutableSetOf()) { it.id }
         if (merged.auditLogs.isNotEmpty()) {
             dao.upsertAuditLogs(merged.auditLogs)
         }
-        if (merged.loyaltyMembers.isNotEmpty()) {
-            dao.upsertLoyaltyMembers(merged.loyaltyMembers)
+        currentLocalAuditLogs.forEach { (id, _) ->
+            if (id !in mergedAuditIds) {
+                enqueueChange("audit_logs", id, "UPSERT")
+                keptLocalChanges = true
+            }
         }
+
+        // 8. Loyalty members: keep current local row if newer or missing from merged
+        val mergedLoyaltyByKey = merged.loyaltyMembers.associateBy { it.phoneKey }
+        val finalLoyalty = mutableListOf<LoyaltyMemberEntity>()
+        for (key in (currentLocalLoyaltyMembers.keys + mergedLoyaltyByKey.keys)) {
+            val local = currentLocalLoyaltyMembers[key]
+            val incoming = mergedLoyaltyByKey[key]
+            val winner = when {
+                local != null && incoming != null -> if (local.updatedAtMs > incoming.updatedAtMs) local else incoming
+                local != null -> local
+                else -> incoming!!
+            }
+            finalLoyalty.add(winner)
+            if (local != null && winner == local && (incoming == null || winner != incoming)) {
+                enqueueChange("loyalty_members", key, "UPSERT")
+                keptLocalChanges = true
+            }
+        }
+        if (finalLoyalty.isNotEmpty()) {
+            dao.upsertLoyaltyMembers(finalLoyalty)
+        }
+
+        // 9. Stock logs (append-only): apply merged logs & re-enqueue any local non-compacted logs missing from merged
+        val mergedStockLogIds = merged.stockLogs.mapTo(mutableSetOf()) { it.id }
+        val archivedWatermarks = mutableMapOf<String, Long>()
         if (merged.stockLogs.isNotEmpty()) {
             val (archivedLogs, regularLogs) = merged.stockLogs.partition { StockLedger.isArchivedLog(it) }
             archivedLogs.forEach { arch ->
+                archivedWatermarks[arch.productId] = maxOf(archivedWatermarks[arch.productId] ?: 0L, arch.timestampMs)
                 dao.deleteCompactedStockLogs(arch.productId, arch.id, arch.timestampMs)
                 dao.upsertArchivedStockLog(arch)
             }
@@ -1618,8 +1902,18 @@ class PosRepository(
                 dao.insertStockLogs(regularLogs)
             }
         }
+        currentLocalStockLogs.forEach { (id, localLog) ->
+            if (id !in mergedStockLogIds && !StockLedger.isArchivedLog(localLog)) {
+                val watermark = archivedWatermarks[localLog.productId]
+                if (watermark == null || localLog.timestampMs > watermark) {
+                    enqueueChange("stock_logs", id, "UPSERT")
+                    keptLocalChanges = true
+                }
+            }
+        }
         compactOldStockLogs(nowMs)
         recomputeAllProductStocks()
+
         if (merged.heldOrders.isNotEmpty()) {
             dao.upsertHeldOrders(merged.heldOrders)
         }
@@ -1630,30 +1924,97 @@ class PosRepository(
             }
         }
 
-        // Apply expenses + remove tombstoned expenses
-        if (merged.expenses.isNotEmpty()) {
-            dao.upsertExpenses(merged.expenses)
+        // 10. Expenses: keep current local row if newer or missing (unless tombstoned at >= local.updatedAtMs)
+        val mergedExpensesById = merged.expenses.associateBy { it.id }
+        val finalExpenses = mutableListOf<ExpenseEntity>()
+        val finalExpenseIds = mutableSetOf<String>()
+        for (id in (currentLocalExpenses.keys + mergedExpensesById.keys)) {
+            val local = currentLocalExpenses[id]
+            val incoming = mergedExpensesById[id]
+            val tombstoneTs = merged.deletedExpenseIds[id]
+            val winner: ExpenseEntity? = when {
+                local != null && incoming != null -> {
+                    if (local.updatedAtMs > incoming.updatedAtMs) local else incoming
+                }
+                local != null -> {
+                    if (tombstoneTs != null && tombstoneTs >= local.updatedAtMs) null else local
+                }
+                else -> incoming
+            }
+            if (winner != null) {
+                finalExpenses.add(winner)
+                finalExpenseIds.add(id)
+                if (local != null && winner == local && (incoming == null || winner != incoming)) {
+                    enqueueChange("expenses", id, "UPSERT")
+                    keptLocalChanges = true
+                }
+            }
         }
-        val activeExpenseIds = merged.expenses.map { it.id }.toSet()
+        if (finalExpenses.isNotEmpty()) {
+            dao.upsertExpenses(finalExpenses)
+        }
         merged.deletedExpenseIds.keys.forEach { delExpenseId ->
-            if (delExpenseId !in activeExpenseIds) {
+            if (delExpenseId !in finalExpenseIds) {
                 rememberedDeletedExpenseIds.add(delExpenseId)
                 dao.deleteExpenseById(delExpenseId)
             }
         }
 
-        // Apply append-only suppliers, purchases, and supplier payments
-        if (merged.suppliers.isNotEmpty()) {
-            dao.upsertSuppliers(merged.suppliers)
+        // 11. Suppliers: keep current local row if newer or missing from merged
+        val mergedSuppliersById = merged.suppliers.associateBy { it.id }
+        val finalSuppliers = mutableListOf<SupplierEntity>()
+        for (id in (currentLocalSuppliers.keys + mergedSuppliersById.keys)) {
+            val local = currentLocalSuppliers[id]
+            val incoming = mergedSuppliersById[id]
+            val winner = when {
+                local != null && incoming != null -> if (local.updatedAtMs > incoming.updatedAtMs) local else incoming
+                local != null -> local
+                else -> incoming!!
+            }
+            finalSuppliers.add(winner)
+            if (local != null && winner == local && (incoming == null || winner != incoming)) {
+                enqueueChange("suppliers", id, "UPSERT")
+                keptLocalChanges = true
+            }
         }
+        if (finalSuppliers.isNotEmpty()) {
+            dao.upsertSuppliers(finalSuppliers)
+        }
+
+        // 12. Purchases (append-only): keep current local row if missing from merged
+        val mergedPurchaseIds = merged.purchases.mapTo(mutableSetOf()) { it.id }
         if (merged.purchases.isNotEmpty()) {
             dao.upsertPurchases(merged.purchases)
         }
+        currentLocalPurchases.forEach { (id, _) ->
+            if (id !in mergedPurchaseIds) {
+                enqueueChange("purchases", id, "UPSERT")
+                keptLocalChanges = true
+            }
+        }
+
+        // 13. Supplier payments (append-only): keep current local row if missing from merged
+        val mergedSupplierPaymentIds = merged.supplierPayments.mapTo(mutableSetOf()) { it.id }
         if (merged.supplierPayments.isNotEmpty()) {
             dao.upsertSupplierPayments(merged.supplierPayments)
         }
+        currentLocalSupplierPayments.forEach { (id, _) ->
+            if (id !in mergedSupplierPaymentIds) {
+                enqueueChange("supplier_payments", id, "UPSERT")
+                keptLocalChanges = true
+            }
+        }
+
+        // 14. Cash movements (append-only): keep current local row if missing from merged
+        val mergedCashMovementIds = merged.cashMovements.mapTo(mutableSetOf()) { it.id }
         if (merged.cashMovements.isNotEmpty()) {
             dao.upsertCashMovements(merged.cashMovements)
+        }
+        currentLocalCashMovements.forEach { (id, _) ->
+            if (id !in mergedCashMovementIds) {
+                enqueueChange("cash_movements", id, "UPSERT")
+                keptLocalChanges = true
+            }
         }
 
         // Apply staff (preserving at least one Admin)
@@ -1680,25 +2041,41 @@ class PosRepository(
                 lastSettingsUpdatedAtMs = merged.settingsUpdatedAtMs
             }
         }
+
+        return keptLocalChanges
     }
 
     /**
      * Full bi-directional Google Drive sync: pulls remote file, merges safely, uploads merged file,
-     * applies merged records locally, and removes flushed sync_queue entries.
+     * applies merged records locally (re-merging against current Room state), removes only unchanged
+     * sync_queue entries, and runs a follow-up sync pass if newer local changes were preserved.
      */
     suspend fun syncWithGoogleDrive(): Result<DriveSyncOutcome> {
         val drive = driveSync
             ?: return Result.failure(IllegalStateException("Google Drive sync is unavailable"))
-        val snapshotKeysBeforeSync = dao.getSyncQueueOnce().map { it.queueKey }
-        val localSnapshot = buildLocalDriveSnapshot()
-        val result = drive.syncSnapshot(localSnapshot)
-        result.onSuccess { outcome ->
-            applyMergedDriveSnapshot(outcome.mergedSnapshot)
-            snapshotKeysBeforeSync.forEach { key ->
-                dao.removeSyncItem(key)
+        var lastOutcome: DriveSyncOutcome? = null
+        val maxPasses = 2
+        for (pass in 0 until maxPasses) {
+            val queueSnapshotBeforeSync = dao.getSyncQueueOnce().associate { it.queueKey to it.createdAtMs }
+            val localSnapshot = buildLocalDriveSnapshot()
+            val result = drive.syncSnapshot(localSnapshot)
+            val outcome = result.getOrElse { return Result.failure(it) }
+            val keptLocalChanges = applyMergedDriveSnapshot(outcome.mergedSnapshot)
+            val currentQueueAfterApply = dao.getSyncQueueOnce().associate { it.queueKey to it.createdAtMs }
+            queueSnapshotBeforeSync.forEach { (key, beforeCreatedAtMs) ->
+                // Only clear a queue key if that row has NOT changed since buildLocalDriveSnapshot()
+                if (currentQueueAfterApply[key] == beforeCreatedAtMs) {
+                    dao.removeSyncItem(key)
+                }
+            }
+            val remainingChangedKeys = dao.getSyncQueueOnce().isNotEmpty()
+            val needsAnotherSync = keptLocalChanges || remainingChangedKeys
+            lastOutcome = outcome.copy(needsFollowUpSync = needsAnotherSync && pass == maxPasses - 1)
+            if (!keptLocalChanges) {
+                return Result.success(outcome.copy(needsFollowUpSync = remainingChangedKeys))
             }
         }
-        return result
+        return Result.success(lastOutcome!!)
     }
 
     /**
@@ -1708,24 +2085,24 @@ class PosRepository(
         val drive = driveSync ?: return Result.success(null)
         val localSnapshot = buildLocalDriveSnapshot()
         val result = drive.pullAndMerge(localSnapshot)
-        result.onSuccess { outcome ->
-            if (outcome != null) {
-                applyMergedDriveSnapshot(outcome.mergedSnapshot)
-            }
-        }
-        return result
+        val outcome = result.getOrElse { return Result.failure(it) } ?: return Result.success(null)
+        val keptLocalChanges = applyMergedDriveSnapshot(outcome.mergedSnapshot)
+        return Result.success(outcome.copy(needsFollowUpSync = keptLocalChanges))
     }
 
     suspend fun getPendingSyncCount(): Int = dao.getSyncQueueOnce().size
 
     private suspend fun enqueueChange(collection: String, docId: String, action: String) {
+        val key = "$collection:$docId"
+        val existing = dao.getSyncQueueItem(key)
+        val nextTs = maxOf(System.currentTimeMillis(), (existing?.createdAtMs ?: 0L) + 1L)
         dao.enqueueSync(
             SyncQueueEntity(
-                queueKey = "$collection:$docId",
+                queueKey = key,
                 collectionName = collection,
                 documentId = docId,
                 action = action,
-                createdAtMs = System.currentTimeMillis()
+                createdAtMs = nextTs
             )
         )
     }
