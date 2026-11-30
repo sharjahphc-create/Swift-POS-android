@@ -56,6 +56,14 @@ data class ExpiredWriteOffResult(
     val totalCostWrittenOff: Double
 )
 
+data class StockShortfall(
+    val productId: String,
+    val productName: String,
+    val unit: String,
+    val requestedQty: Double,
+    val availableQty: Double
+)
+
 class PosRepository(
     private val dao: SwiftPosDao,
     private val driveSync: GoogleDriveSyncRepository? = null
@@ -824,6 +832,47 @@ class PosRepository(
     }
 
     // --- SALES, CREDIT & REFUNDS (PURCHASE EVENTS) ---
+
+    /**
+     * Authoritative pre-checkout validation against live Room product & batch rows.
+     * Aggregates quantities across split lines of the same product so multi-batch cart
+     * lines are checked accurately against the sum of current batch quantities.
+     */
+    suspend fun checkStockShortfalls(lineItems: List<SaleLineItem>): List<StockShortfall> {
+        if (lineItems.isEmpty()) return emptyList()
+        val totalsByProduct = linkedMapOf<String, Triple<String, String, Double>>()
+        for (item in lineItems) {
+            if (item.quantity <= BatchManager.EPSILON) continue
+            val prev = totalsByProduct[item.productId]
+            val newQty = BatchManager.roundQty((prev?.third ?: 0.0) + item.quantity)
+            totalsByProduct[item.productId] = Triple(
+                prev?.first ?: item.name,
+                prev?.second ?: item.unit,
+                newQty
+            )
+        }
+        val shortfalls = mutableListOf<StockShortfall>()
+        for ((productId, meta) in totalsByProduct) {
+            val (fallbackName, fallbackUnit, requestedQty) = meta
+            val dbProduct = dao.getProductById(productId)
+            val dbBatches = dao.getBatchesForProductOnce(productId)
+            val availableQty = if (dbProduct != null) {
+                BatchManager.availableStock(dbProduct, dbBatches)
+            } else {
+                0.0
+            }
+            if (requestedQty > availableQty + BatchManager.EPSILON) {
+                shortfalls += StockShortfall(
+                    productId = productId,
+                    productName = dbProduct?.name ?: fallbackName,
+                    unit = dbProduct?.unit ?: fallbackUnit,
+                    requestedQty = requestedQty,
+                    availableQty = availableQty
+                )
+            }
+        }
+        return shortfalls
+    }
 
     suspend fun saveSaleAndDeductStock(sale: SaleEntity) {
         if (sale.creditAmount > 0.005) {

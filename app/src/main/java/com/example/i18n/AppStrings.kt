@@ -175,6 +175,22 @@ data class BatchAddStrings(
 )
 
 @Immutable
+data class StockControlStrings(
+    val stockControlSectionTitle: String,
+    val allowSellOutOfStockTitle: String,
+    val allowSellOutOfStockHelper: String,
+    val allowSellOutOfStockStatusOn: String,
+    val allowSellOutOfStockStatusOff: String,
+    val outOfStockLabel: String,
+    val outOfStockMessageTemplate: String,
+    val onlyLeftInStockTemplate: String,
+    val checkoutInsufficientStockPrefix: String,
+    val heldOrderStockAdjustedPrefix: String,
+    val removedOutOfStockLabel: String,
+    val editQuantityDialogTitle: String
+)
+
+@Immutable
 data class AppStrings(
     val appTitle: String,
     val pinTitle: String,
@@ -417,7 +433,8 @@ data class AppStrings(
     val expenseStrings: ExpenseStrings,
     val supplierStrings: SupplierPurchaseStrings,
     val cashMovementStrings: CashMovementStrings,
-    val batchAddStrings: BatchAddStrings
+    val batchAddStrings: BatchAddStrings,
+    val stockControlStrings: StockControlStrings
 ) {
     val expensesTitle: String get() = expenseStrings.expensesTitle
     val addExpense: String get() = expenseStrings.addExpense
@@ -508,6 +525,25 @@ data class AppStrings(
     val batchQuantityLabel: String get() = batchAddStrings.batchQuantityLabel
     val requireApprovalStockAdjust: String get() = batchAddStrings.requireApprovalStockAdjust
     val approvalActionLostWarning: String get() = batchAddStrings.approvalActionLostWarning
+
+    val stockControlSectionTitle: String get() = stockControlStrings.stockControlSectionTitle
+    val allowSellOutOfStockTitle: String get() = stockControlStrings.allowSellOutOfStockTitle
+    val allowSellOutOfStockHelper: String get() = stockControlStrings.allowSellOutOfStockHelper
+    val allowSellOutOfStockStatusOn: String get() = stockControlStrings.allowSellOutOfStockStatusOn
+    val allowSellOutOfStockStatusOff: String get() = stockControlStrings.allowSellOutOfStockStatusOff
+    val outOfStockLabel: String get() = stockControlStrings.outOfStockLabel
+    val outOfStockMessageTemplate: String get() = stockControlStrings.outOfStockMessageTemplate
+    val onlyLeftInStockTemplate: String get() = stockControlStrings.onlyLeftInStockTemplate
+    val checkoutInsufficientStockPrefix: String get() = stockControlStrings.checkoutInsufficientStockPrefix
+    val heldOrderStockAdjustedPrefix: String get() = stockControlStrings.heldOrderStockAdjustedPrefix
+    val removedOutOfStockLabel: String get() = stockControlStrings.removedOutOfStockLabel
+    val editQuantityDialogTitle: String get() = stockControlStrings.editQuantityDialogTitle
+
+    fun formatOutOfStock(productName: String): String =
+        outOfStockMessageTemplate.replace("{product}", productName)
+
+    fun formatOnlyLeftInStock(qtyText: String): String =
+        onlyLeftInStockTemplate.replace("{qty}", qtyText)
 }
 
 object Translations {
@@ -851,6 +887,20 @@ object Translations {
             batchQuantityLabel = "Batch Quantity",
             requireApprovalStockAdjust = "Require approval for stock & batch adjustments",
             approvalActionLostWarning = "Approval succeeded but the action was lost, please retry"
+        ),
+        stockControlStrings = StockControlStrings(
+            stockControlSectionTitle = "Stock & Checkout Controls",
+            allowSellOutOfStockTitle = "Allow selling out-of-stock items",
+            allowSellOutOfStockHelper = "When off, items with zero stock or insufficient stock are blocked at register and checkout.",
+            allowSellOutOfStockStatusOn = "Out-of-stock sales allowed (Admin setting)",
+            allowSellOutOfStockStatusOff = "Out-of-stock sales blocked (Admin setting)",
+            outOfStockLabel = "Out of stock",
+            outOfStockMessageTemplate = "{product} is out of stock",
+            onlyLeftInStockTemplate = "Only {qty} left in stock",
+            checkoutInsufficientStockPrefix = "Insufficient stock",
+            heldOrderStockAdjustedPrefix = "Held order adjusted for current stock",
+            removedOutOfStockLabel = "removed",
+            editQuantityDialogTitle = "Set Quantity"
         )
     )
 
@@ -1186,6 +1236,20 @@ object Translations {
             batchQuantityLabel = "كمية الدفعة",
             requireApprovalStockAdjust = "طلب الموافقة عند تعديل المخزون والدفعات",
             approvalActionLostWarning = "تمت الموافقة لكن الإجراء فُقد، يرجى المحاولة مجدداً"
+        ),
+        stockControlStrings = StockControlStrings(
+            stockControlSectionTitle = "ضوابط المخزون والدفع",
+            allowSellOutOfStockTitle = "السماح ببيع الأصناف غير المتوفرة في المخزون",
+            allowSellOutOfStockHelper = "عند الإيقاف، يتم منع بيع الأصناف التي نفد مخزونها أو تقل كميتها عند الكاشير وعند الدفع.",
+            allowSellOutOfStockStatusOn = "البيع بدون مخزون مسموح (إعداد المشرف)",
+            allowSellOutOfStockStatusOff = "البيع بدون مخزون محظور (إعداد المشرف)",
+            outOfStockLabel = "نفد المخزون",
+            outOfStockMessageTemplate = "{product} غير متوفر في المخزون",
+            onlyLeftInStockTemplate = "متبقي {qty} فقط في المخزون",
+            checkoutInsufficientStockPrefix = "المخزون غير كافٍ",
+            heldOrderStockAdjustedPrefix = "تم تعديل الطلب المعلّق حسب المخزون الحالي",
+            removedOutOfStockLabel = "تمت الإزالة",
+            editQuantityDialogTitle = "تحديد الكمية"
         )
     )
 
@@ -1463,6 +1527,20 @@ object Translations {
             batchQuantityLabel = "Dami ng Batch",
             requireApprovalStockAdjust = "Kailangan ng approval sa pag-adjust ng stock at batch",
             approvalActionLostWarning = "Naaprubahan ngunit nawala ang aksyon, pakisubukang muli"
+        ),
+        stockControlStrings = StockControlStrings(
+            stockControlSectionTitle = "Mga Kontrol sa Stock at Checkout",
+            allowSellOutOfStockTitle = "Payagan ang pagbenta ng walang stock",
+            allowSellOutOfStockHelper = "Kapag naka-off, haharangan sa register at checkout ang mga item na ubos o kulang ang stock.",
+            allowSellOutOfStockStatusOn = "Pinapayagan ang bentahan ng walang stock (Setting ng Admin)",
+            allowSellOutOfStockStatusOff = "Naka-block ang bentahan ng walang stock (Setting ng Admin)",
+            outOfStockLabel = "Ubos na ang stock",
+            outOfStockMessageTemplate = "Ubos na ang stock ng {product}",
+            onlyLeftInStockTemplate = "{qty} na lang ang natitira sa stock",
+            checkoutInsufficientStockPrefix = "Kulang ang stock",
+            heldOrderStockAdjustedPrefix = "Na-adjust ang naka-hold na order ayon sa stock",
+            removedOutOfStockLabel = "tinanggal",
+            editQuantityDialogTitle = "Itakda ang Dami"
         )
     )
 
@@ -1734,6 +1812,20 @@ object Translations {
             batchQuantityLabel = "बैच मात्रा",
             requireApprovalStockAdjust = "स्टॉक और बैच बदलाव के लिए मंजूरी आवश्यक",
             approvalActionLostWarning = "मंजूरी मिल गई लेकिन कार्रवाई खो गई, कृपया पुनः प्रयास करें"
+        ),
+        stockControlStrings = StockControlStrings(
+            stockControlSectionTitle = "स्टॉक और चेकआउट नियंत्रण",
+            allowSellOutOfStockTitle = "आउट-ऑफ-स्टॉक आइटम बेचने की अनुमति दें",
+            allowSellOutOfStockHelper = "बंद होने पर, शून्य या कम स्टॉक वाले आइटम रजिस्टर और चेकआउट पर रोके जाते हैं।",
+            allowSellOutOfStockStatusOn = "आउट-ऑफ-स्टॉक बिक्री की अनुमति है (एडमिन सेटिंग)",
+            allowSellOutOfStockStatusOff = "आउट-ऑफ-स्टॉक बिक्री अवरुद्ध है (एडमिन सेटिंग)",
+            outOfStockLabel = "स्टॉक समाप्त",
+            outOfStockMessageTemplate = "{product} का स्टॉक समाप्त है",
+            onlyLeftInStockTemplate = "स्टॉक में केवल {qty} शेष है",
+            checkoutInsufficientStockPrefix = "पर्याप्त स्टॉक नहीं",
+            heldOrderStockAdjustedPrefix = "मौजूदा स्टॉक के अनुसार होल्ड ऑर्डर अपडेट किया गया",
+            removedOutOfStockLabel = "हटाया गया",
+            editQuantityDialogTitle = "मात्रा दर्ज करें"
         )
     )
 
@@ -2006,6 +2098,20 @@ object Translations {
             batchQuantityLabel = "بیچ کی مقدار",
             requireApprovalStockAdjust = "اسٹاک اور بیچ تبدیلی کے لیے منظوری درکار ہے",
             approvalActionLostWarning = "منظوری مل گئی لیکن کارروائی ضائع ہو گئی، براہ کرم دوبارہ کوشش کریں"
+        ),
+        stockControlStrings = StockControlStrings(
+            stockControlSectionTitle = "اسٹاک اور چیک آؤٹ کنٹرولز",
+            allowSellOutOfStockTitle = "ختم شدہ اسٹاک آئٹمز فروخت کرنے کی اجازت دیں",
+            allowSellOutOfStockHelper = "بند ہونے پر، صفر یا کم اسٹاک والے آئٹمز رجسٹر اور چیک آؤٹ پر روک دیے جاتے ہیں۔",
+            allowSellOutOfStockStatusOn = "بغیر اسٹاک فروخت کی اجازت ہے (ایڈمن سیٹنگ)",
+            allowSellOutOfStockStatusOff = "بغیر اسٹاک فروخت بند ہے (ایڈمن سیٹنگ)",
+            outOfStockLabel = "اسٹاک ختم",
+            outOfStockMessageTemplate = "{product} کا اسٹاک ختم ہے",
+            onlyLeftInStockTemplate = "اسٹاک میں صرف {qty} باقی ہے",
+            checkoutInsufficientStockPrefix = "اسٹاک ناکافی ہے",
+            heldOrderStockAdjustedPrefix = "موجودہ اسٹاک کے مطابق ہولڈ آرڈر تبدیل کیا گیا",
+            removedOutOfStockLabel = "ہٹا دیا گیا",
+            editQuantityDialogTitle = "مقدار مقرر کریں"
         )
     )
 }

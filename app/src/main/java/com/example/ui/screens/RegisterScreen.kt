@@ -71,6 +71,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -87,6 +88,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.local.BatchEntity
 import com.example.data.local.HeldOrderEntity
 import com.example.data.local.ProductEntity
 import com.example.data.local.StoreSettingsEntity
@@ -100,6 +102,7 @@ import com.example.ui.theme.DangerRed
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.SuccessGreen
 import com.example.ui.theme.WarningAmber
+import com.example.util.BatchManager
 import com.example.util.SmsHelper
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -126,7 +129,8 @@ fun RegisterScreen(
     onDeleteHeldOrder: (String) -> Unit,
     onOpenScanner: () -> Unit,
     onBarcodeWedgeScanned: (String) -> Unit,
-    onOpenCheckout: () -> Unit
+    onOpenCheckout: () -> Unit,
+    batches: List<BatchEntity> = emptyList()
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("ALL") }
@@ -134,7 +138,10 @@ fun RegisterScreen(
     var showHeldOrdersDialog by remember { mutableStateOf(false) }
     var showHoldLabelDialog by remember { mutableStateOf(false) }
     var editingItemDiscount by remember { mutableStateOf<CartItem?>(null) }
+    var editingItemQuantity by remember { mutableStateOf<CartItem?>(null) }
     var showOrderDiscountDialog by remember { mutableStateOf(false) }
+
+    val batchesByProduct = remember(batches) { batches.groupBy { it.productId } }
 
     // HID USB/Bluetooth Keyboard Wedge Barcode Scanner Buffer
     var hidBuffer by remember { mutableStateOf("") }
@@ -358,8 +365,12 @@ fun RegisterScreen(
                         ) {
                             items(filteredProducts, key = { it.id }) { product ->
                                 val inCartQty = cartItems.filter { it.productId == product.id }.sumOf { it.quantity }
+                                val prodBatches = batchesByProduct[product.id].orEmpty()
+                                val availableStock = BatchManager.availableStock(product, prodBatches)
                                 ProductRegisterCard(
                                     product = product,
+                                    availableStock = availableStock,
+                                    allowSellOutOfStock = settings.allowSellOutOfStock,
                                     inCartQty = inCartQty,
                                     currencyCode = settings.currencyCode,
                                     strings = strings,
@@ -465,6 +476,7 @@ fun RegisterScreen(
                         showAddMoreButton = false,
                         onAddMoreItems = {},
                         onUpdateQty = onUpdateQty,
+                        onEditItemQuantity = { editingItemQuantity = it },
                         onRemoveItem = onRemoveItem,
                         onEditItemDiscount = { editingItemDiscount = it },
                         onEditOrderDiscount = { showOrderDiscountDialog = true },
@@ -551,6 +563,7 @@ fun RegisterScreen(
                                     showAddMoreButton = true,
                                     onAddMoreItems = { showMobileCartSheet = false },
                                     onUpdateQty = onUpdateQty,
+                                    onEditItemQuantity = { editingItemQuantity = it },
                                     onRemoveItem = onRemoveItem,
                                     onEditItemDiscount = { editingItemDiscount = it },
                                     onEditOrderDiscount = { showOrderDiscountDialog = true },
@@ -682,6 +695,19 @@ fun RegisterScreen(
         )
     }
 
+    // Line-Item Decimal Quantity Dialog (supports weighted items like kg/L)
+    editingItemQuantity?.let { item ->
+        QuantityEditorDialog(
+            item = item,
+            strings = strings,
+            onDismiss = { editingItemQuantity = null },
+            onSave = { qty ->
+                onUpdateQty(item.lineKey, qty)
+                editingItemQuantity = null
+            }
+        )
+    }
+
     // Order-Level Discount Dialog
     if (showOrderDiscountDialog) {
         DiscountEditorDialog(
@@ -701,32 +727,42 @@ fun RegisterScreen(
 @Composable
 private fun ProductRegisterCard(
     product: ProductEntity,
+    availableStock: Double,
+    allowSellOutOfStock: Boolean,
     inCartQty: Double,
     currencyCode: String,
     strings: AppStrings,
     onClick: () -> Unit
 ) {
     val now = System.currentTimeMillis()
+    val isOutOfStock = availableStock <= BatchManager.EPSILON
+    val isDisabledOutOfStock = isOutOfStock && !allowSellOutOfStock
     val isExpired = PosCalculations.isExpired(product.expiryDateEpochMs, now)
     val isExpiringSoon = !isExpired && PosCalculations.isExpiringWithin30Days(product.expiryDateEpochMs, now)
-    val isLowStock = product.stock <= product.minStock
+    val isLowStock = availableStock <= product.minStock
 
     Surface(
         shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 1.dp,
+        color = if (isDisabledOutOfStock) {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
+        tonalElevation = if (isDisabledOutOfStock) 0.dp else 1.dp,
         modifier = Modifier
             .fillMaxWidth()
             .border(
-                width = if (inCartQty > 0) 2.dp else 1.dp,
+                width = if (!isDisabledOutOfStock && inCartQty > 0) 2.dp else 1.dp,
                 color = when {
+                    isDisabledOutOfStock -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
                     inCartQty > 0 -> SuccessGreen
+                    isOutOfStock -> DangerRed.copy(alpha = 0.6f)
                     isExpired -> DangerRed.copy(alpha = 0.6f)
                     else -> MaterialTheme.colorScheme.outlineVariant
                 },
                 shape = RoundedCornerShape(16.dp)
             )
-            .clickable(onClick = onClick)
+            .clickable(enabled = !isDisabledOutOfStock, onClick = onClick)
             .testTag("product_card_${product.id}")
     ) {
         Column(
@@ -742,7 +778,8 @@ private fun ProductRegisterCard(
             ) {
                 Surface(
                     shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.alpha(if (isDisabledOutOfStock) 0.55f else 1f)
                 ) {
                     Text(
                         text = product.unit,
@@ -753,7 +790,22 @@ private fun ProductRegisterCard(
                     )
                 }
 
-                if (inCartQty > 0) {
+                if (isDisabledOutOfStock) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f),
+                        modifier = Modifier.testTag("out_of_stock_label_${product.id}")
+                    ) {
+                        Text(
+                            text = strings.outOfStockLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            maxLines = 1
+                        )
+                    }
+                } else if (inCartQty > 0) {
                     Surface(
                         shape = CircleShape,
                         color = SuccessGreen
@@ -764,6 +816,21 @@ private fun ProductRegisterCard(
                             fontWeight = FontWeight.Bold,
                             color = Color.White,
                             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                        )
+                    }
+                } else if (isOutOfStock) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = DangerRed.copy(alpha = 0.16f),
+                        modifier = Modifier.testTag("out_of_stock_badge_${product.id}")
+                    ) {
+                        Text(
+                            text = strings.outOfStockLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = DangerRed,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            maxLines = 1
                         )
                     }
                 } else if (isExpired) {
@@ -802,12 +869,18 @@ private fun ProductRegisterCard(
                         .fillMaxWidth()
                         .height(68.dp)
                         .clip(RoundedCornerShape(10.dp))
+                        .alpha(if (isDisabledOutOfStock) 0.35f else 1f)
                 )
             }
 
             Text(
                 text = product.name,
                 style = MaterialTheme.typography.titleSmall,
+                color = if (isDisabledOutOfStock) {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 minLines = 2
@@ -823,18 +896,49 @@ private fun ProductRegisterCard(
                     style = MaterialTheme.typography.titleMedium,
                     fontFamily = JetBrainsMonoFontFamily,
                     fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = if (isDisabledOutOfStock) {
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
 
-                Text(
-                    text = "${SmsHelper.formatQuantity(product.stock)} left",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (isLowStock) DangerRed else MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontWeight = if (isLowStock) FontWeight.Bold else FontWeight.Normal,
-                    maxLines = 1
-                )
+                if (isOutOfStock) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = if (isDisabledOutOfStock) {
+                            Color.Transparent
+                        } else {
+                            DangerRed.copy(alpha = 0.14f)
+                        }
+                    ) {
+                        Text(
+                            text = strings.outOfStockLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isDisabledOutOfStock) {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                            } else {
+                                DangerRed
+                            },
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(
+                                horizontal = if (isDisabledOutOfStock) 0.dp else 5.dp,
+                                vertical = if (isDisabledOutOfStock) 0.dp else 1.dp
+                            ),
+                            maxLines = 1
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "${SmsHelper.formatQuantity(availableStock)} left",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isLowStock) DangerRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = if (isLowStock) FontWeight.Bold else FontWeight.Normal,
+                        maxLines = 1
+                    )
+                }
             }
         }
     }
@@ -851,6 +955,7 @@ private fun CartPanelContent(
     showAddMoreButton: Boolean,
     onAddMoreItems: () -> Unit,
     onUpdateQty: (String, Double) -> Unit,
+    onEditItemQuantity: (CartItem) -> Unit,
     onRemoveItem: (String) -> Unit,
     onEditItemDiscount: (CartItem) -> Unit,
     onEditOrderDiscount: () -> Unit,
@@ -991,12 +1096,21 @@ private fun CartPanelContent(
                                             Icon(Icons.Default.Remove, contentDescription = "Decrease", modifier = Modifier.size(16.dp))
                                         }
                                     }
-                                    Text(
-                                        text = "${SmsHelper.formatQuantity(item.quantity)} ${item.unit}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontWeight = FontWeight.Bold
-                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.surface,
+                                        modifier = Modifier
+                                            .clickable { onEditItemQuantity(item) }
+                                            .testTag("cart_qty_value_${item.lineKey}")
+                                    ) {
+                                        Text(
+                                            text = "${SmsHelper.formatQuantity(item.quantity)} ${item.unit}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                        )
+                                    }
                                     Surface(
                                         shape = CircleShape,
                                         color = MaterialTheme.colorScheme.surface,
@@ -1206,6 +1320,59 @@ private fun DiscountEditorDialog(
                 TextButton(onClick = { onSave(DiscountType.NONE, 0.0) }) { Text("Remove") }
                 TextButton(onClick = onDismiss) { Text("Cancel") }
             }
+        }
+    )
+}
+
+@Composable
+private fun QuantityEditorDialog(
+    item: CartItem,
+    strings: AppStrings,
+    onDismiss: () -> Unit,
+    onSave: (Double) -> Unit
+) {
+    var rawQty by remember(item.lineKey, item.quantity) {
+        mutableStateOf(SmsHelper.formatQuantity(item.quantity))
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "${strings.editQuantityDialogTitle}: ${item.name}",
+                style = MaterialTheme.typography.titleMedium
+            )
+        },
+        text = {
+            OutlinedTextField(
+                value = rawQty,
+                onValueChange = { input ->
+                    val filtered = input.filter { it.isDigit() || it == '.' }
+                    if (filtered.count { it == '.' } <= 1) {
+                        rawQty = filtered
+                    }
+                },
+                label = { Text("${strings.batchQuantityLabel} (${item.unit})") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("cart_qty_input")
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val parsed = rawQty.toDoubleOrNull() ?: 0.0
+                    onSave(parsed)
+                },
+                modifier = Modifier.testTag("cart_qty_save_button")
+            ) {
+                Text("Apply")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
         }
     )
 }

@@ -139,6 +139,18 @@ object BatchManager {
     }
 
     /**
+     * Authoritative available stock for a product: sum of its batch quantities when batches exist,
+     * falling back to product.stock (clamped >= 0) when no batch rows are present.
+     */
+    fun availableStock(product: ProductEntity, productBatches: List<BatchEntity>): Double {
+        return if (productBatches.isNotEmpty()) {
+            totalStock(productBatches)
+        } else {
+            roundQty(product.stock.coerceAtLeast(0.0))
+        }
+    }
+
+    /**
      * Allocates [requestedQty] across [batches] in FEFO order, spilling from earliest-expiring
      * batch into subsequent batches as needed.
      */

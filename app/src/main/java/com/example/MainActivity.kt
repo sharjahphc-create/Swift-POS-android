@@ -708,7 +708,8 @@ fun SwiftPosRootApp(viewModel: SwiftPosViewModel) {
                                                     showScannerDialog = true
                                                 }
                                             },
-                                            onOpenCheckout = { showCheckoutDialog = true }
+                                            onOpenCheckout = { showCheckoutDialog = true },
+                                            batches = batches
                                         )
 
                                         MainTab.INVENTORY -> InventoryScreen(

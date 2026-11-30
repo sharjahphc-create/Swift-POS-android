@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.LocalOffer
@@ -97,6 +98,7 @@ import com.example.i18n.SupportedLocales
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.SuccessGreen
+import com.example.ui.theme.WarningAmber
 import com.example.util.EscPosPrinter
 import com.example.util.PairedBluetoothPrinter
 import com.example.util.QrImageCodec
@@ -572,7 +574,17 @@ fun SettingsScreen(
             )
         }
 
-        // 10. Manager Approval Rules (Admin PIN gates for sensitive cashier actions)
+        // 10. Stock & Checkout Controls (Admin toggle for allowing out-of-stock sales)
+        item {
+            StockControlSettingsCard(
+                settings = settings,
+                strings = strings,
+                isAdmin = isAdmin,
+                onUpdateSettings = onUpdateSettings
+            )
+        }
+
+        // 11. Manager Approval Rules (Admin PIN gates for sensitive cashier actions)
         item {
             ManagerApprovalSettingsCard(
                 settings = settings,
@@ -1529,6 +1541,64 @@ private fun ManagerApprovalSettingsCard(
                     onUpdateSettings(settings.copy(requireApprovalStockAdjust = checked))
                 }
             )
+        }
+    }
+}
+
+@Composable
+private fun StockControlSettingsCard(
+    settings: StoreSettingsEntity,
+    strings: AppStrings,
+    isAdmin: Boolean,
+    onUpdateSettings: (StoreSettingsEntity) -> Unit
+) {
+    SettingsSectionCard(
+        title = strings.stockControlSectionTitle,
+        icon = Icons.Default.Inventory2
+    ) {
+        if (!isAdmin) {
+            Text(
+                text = if (settings.allowSellOutOfStock) {
+                    strings.allowSellOutOfStockStatusOn
+                } else {
+                    strings.allowSellOutOfStockStatusOff
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (settings.allowSellOutOfStock) WarningAmber else MaterialTheme.colorScheme.primary
+            )
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = strings.allowSellOutOfStockTitle,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = strings.allowSellOutOfStockHelper,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = settings.allowSellOutOfStock,
+                    onCheckedChange = { checked ->
+                        onUpdateSettings(settings.copy(allowSellOutOfStock = checked))
+                    },
+                    modifier = Modifier.testTag("switch_allow_sell_out_of_stock")
+                )
+            }
         }
     }
 }

@@ -184,7 +184,8 @@ data class StoreSettingsEntity(
     val requireApprovalProductDelete: Boolean = false,
     val requireApprovalCashOut: Boolean = true,
     val approvalCashOutLimit: Double = 100.0,
-    val requireApprovalStockAdjust: Boolean = false
+    val requireApprovalStockAdjust: Boolean = false,
+    val allowSellOutOfStock: Boolean = false
 )
 
 @Entity(tableName = "sync_queue")

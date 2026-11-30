@@ -770,16 +770,45 @@ class SwiftPosViewModel(
 
     // --- CART & REGISTER OPERATIONS ---
 
-    fun addProductToCart(product: ProductEntity, forceExpiryDiscountPercent: Double? = null) {
+    fun addProductToCart(product: ProductEntity, forceExpiryDiscountPercent: Double? = null): Boolean {
+        return addProductToCartInternal(
+            product = product,
+            forceExpiryDiscountPercent = forceExpiryDiscountPercent,
+            overrideBatches = null
+        )
+    }
+
+    private fun addProductToCartInternal(
+        product: ProductEntity,
+        forceExpiryDiscountPercent: Double? = null,
+        overrideBatches: List<BatchEntity>? = null
+    ): Boolean {
         val now = System.currentTimeMillis()
         val st = settings.value
-        val prodBatches = batches.value.filter { it.productId == product.id }
+        val strings = com.example.i18n.Translations.forCode(st.languageCode)
+        val latestProduct = products.value.firstOrNull { it.id == product.id } ?: product
+        val prodBatches = overrideBatches ?: batches.value.filter { it.productId == latestProduct.id }
+        val availableStock = BatchManager.availableStock(latestProduct, prodBatches)
         val current = _cartItems.value
-        val existingTotalQty = current.filter { it.productId == product.id }.sumOf { it.quantity }
+        val existingTotalQty = BatchManager.roundQty(
+            current.filter { it.productId == latestProduct.id }.sumOf { it.quantity }
+        )
         val newTotalQty = BatchManager.roundQty(existingTotalQty + 1.0)
 
+        if (!st.allowSellOutOfStock && newTotalQty > availableStock + BatchManager.EPSILON) {
+            if (availableStock <= BatchManager.EPSILON) {
+                emitMessage(strings.formatOutOfStock(latestProduct.name), isWarning = true)
+            } else {
+                emitMessage(
+                    strings.formatOnlyLeftInStock(com.example.util.SmsHelper.formatQuantity(availableStock)),
+                    isWarning = true
+                )
+            }
+            return false
+        }
+
         val rebuiltLines = BatchManager.buildCartLinesForProduct(
-            product = product,
+            product = latestProduct,
             productBatches = prodBatches,
             totalQty = newTotalQty,
             settings = st,
@@ -788,28 +817,29 @@ class SwiftPosViewModel(
         )
 
         val firstLine = rebuiltLines.firstOrNull()
-        val earliestExpiry = firstLine?.expiryDateEpochMs ?: product.expiryDateEpochMs
+        val earliestExpiry = firstLine?.expiryDateEpochMs ?: latestProduct.expiryDateEpochMs
         if (rebuiltLines.size > 1) {
-            emitMessage("${product.name}: split into ${rebuiltLines.size} price lines by batch expiry")
+            emitMessage("${latestProduct.name}: split into ${rebuiltLines.size} price lines by batch expiry")
         } else if (PosCalculations.isExpired(earliestExpiry, now)) {
-            emitMessage("WARNING: ${product.name} has an EXPIRED batch!", isWarning = true)
+            emitMessage("WARNING: ${latestProduct.name} has an EXPIRED batch!", isWarning = true)
         } else if (firstLine != null && firstLine.discountType == DiscountType.PERCENT && firstLine.discountValue > 0.0 && earliestExpiry != null) {
             val days = PosCalculations.daysUntilExpiry(earliestExpiry, now)
             val pctStr = com.example.util.SmsHelper.formatQuantity(firstLine.discountValue)
-            emitMessage("Expiry auto-markdown: ${product.name} -$pctStr% (expires in ${days}d)")
+            emitMessage("Expiry auto-markdown: ${latestProduct.name} -$pctStr% (expires in ${days}d)")
         } else if (PosCalculations.isExpiringWithin30Days(earliestExpiry, now) && earliestExpiry != null) {
             val days = PosCalculations.daysUntilExpiry(earliestExpiry, now)
-            emitMessage("Notice: ${product.name} expires in $days day(s)", isWarning = true)
+            emitMessage("Notice: ${latestProduct.name} expires in $days day(s)", isWarning = true)
         }
 
-        val firstIdx = current.indexOfFirst { it.productId == product.id }
-        val withoutProduct = current.filterNot { it.productId == product.id }.toMutableList()
+        val firstIdx = current.indexOfFirst { it.productId == latestProduct.id }
+        val withoutProduct = current.filterNot { it.productId == latestProduct.id }.toMutableList()
         if (firstIdx >= 0) {
             withoutProduct.addAll(firstIdx.coerceAtMost(withoutProduct.size), rebuiltLines)
         } else {
             withoutProduct.addAll(rebuiltLines)
         }
         _cartItems.value = withoutProduct
+        return true
     }
 
     fun handleBarcodeScanned(code: String, onNotFound: (String) -> Unit) {
@@ -818,8 +848,11 @@ class SwiftPosViewModel(
         viewModelScope.launch {
             val found = repository.findProductByCode(clean)
             if (found != null) {
-                addProductToCart(found)
-                emitMessage("Added ${found.name} (${found.unit})")
+                val dbBatches = repository.getBatchesForProductOnce(found.id)
+                val added = addProductToCartInternal(found, overrideBatches = dbBatches)
+                if (added) {
+                    emitMessage("Added ${found.name} (${found.unit})")
+                }
             } else {
                 onNotFound(clean)
             }
@@ -844,51 +877,114 @@ class SwiftPosViewModel(
             ?: current.firstOrNull { it.productId == lineKeyOrProductId }
             ?: return
 
+        val st = settings.value
+        val strings = com.example.i18n.Translations.forCode(st.languageCode)
+        val product = products.value.firstOrNull { it.id == target.productId }
+        val prodBatches = batches.value.filter { it.productId == target.productId }
+        val availableStock: Double? = when {
+            product != null -> BatchManager.availableStock(product, prodBatches)
+            prodBatches.isNotEmpty() -> BatchManager.totalStock(prodBatches)
+            else -> null
+        }
+        val roundedRequestedQty = BatchManager.roundQty(newQty)
+
         if (target.manualDiscountOverride) {
-            if (newQty <= 0.0) {
+            if (roundedRequestedQty <= BatchManager.EPSILON) {
+                removeCartItem(target.lineKey)
+                return
+            }
+            val otherLinesQty = BatchManager.roundQty(
+                current.filter { it.productId == target.productId && it.lineKey != target.lineKey }
+                    .sumOf { it.quantity }
+            )
+            val requestedTotal = BatchManager.roundQty(otherLinesQty + roundedRequestedQty)
+            val finalLineQty = if (!st.allowSellOutOfStock && availableStock != null && requestedTotal > availableStock + BatchManager.EPSILON) {
+                if (availableStock <= BatchManager.EPSILON) {
+                    emitMessage(strings.formatOutOfStock(target.name), isWarning = true)
+                } else {
+                    emitMessage(
+                        strings.formatOnlyLeftInStock(com.example.util.SmsHelper.formatQuantity(availableStock)),
+                        isWarning = true
+                    )
+                }
+                BatchManager.roundQty((availableStock - otherLinesQty).coerceAtLeast(0.0))
+            } else {
+                roundedRequestedQty
+            }
+            if (finalLineQty <= BatchManager.EPSILON) {
                 removeCartItem(target.lineKey)
                 return
             }
             _cartItems.value = current.map {
-                if (it.lineKey == target.lineKey) it.copy(quantity = BatchManager.roundQty(newQty)) else it
+                if (it.lineKey == target.lineKey) it.copy(quantity = finalLineQty) else it
             }
             return
         }
 
-        val delta = newQty - target.quantity
         val prodLines = current.filter { it.productId == target.productId }
-        val newTotalQty = BatchManager.roundQty((prodLines.sumOf { it.quantity } + delta).coerceAtLeast(0.0))
+        val otherManualLines = prodLines.filter { it.manualDiscountOverride }
+        val otherManualQty = BatchManager.roundQty(otherManualLines.sumOf { it.quantity })
+        val delta = roundedRequestedQty - target.quantity
+        var newTotalQty = BatchManager.roundQty((prodLines.sumOf { it.quantity } + delta).coerceAtLeast(0.0))
         if (newTotalQty <= BatchManager.EPSILON) {
             _cartItems.value = current.filterNot { it.productId == target.productId }
             return
         }
 
-        val product = products.value.firstOrNull { it.id == target.productId }
+        if (!st.allowSellOutOfStock && availableStock != null && newTotalQty > availableStock + BatchManager.EPSILON) {
+            if (availableStock <= BatchManager.EPSILON) {
+                emitMessage(strings.formatOutOfStock(target.name), isWarning = true)
+            } else {
+                emitMessage(
+                    strings.formatOnlyLeftInStock(com.example.util.SmsHelper.formatQuantity(availableStock)),
+                    isWarning = true
+                )
+            }
+            newTotalQty = BatchManager.roundQty(availableStock.coerceAtLeast(0.0))
+            if (newTotalQty <= BatchManager.EPSILON) {
+                _cartItems.value = current.filterNot { it.productId == target.productId }
+                return
+            }
+        }
+
         if (product == null) {
-            if (newQty <= 0.0) {
+            val otherLinesQty = BatchManager.roundQty(
+                prodLines.filter { it.lineKey != target.lineKey }.sumOf { it.quantity }
+            )
+            val finalLineQty = BatchManager.roundQty((newTotalQty - otherLinesQty).coerceAtLeast(0.0))
+            if (finalLineQty <= BatchManager.EPSILON) {
                 removeCartItem(target.lineKey)
             } else {
                 _cartItems.value = current.map {
-                    if (it.lineKey == target.lineKey) it.copy(quantity = BatchManager.roundQty(newQty)) else it
+                    if (it.lineKey == target.lineKey) it.copy(quantity = finalLineQty) else it
                 }
             }
             return
         }
 
-        val prodBatches = batches.value.filter { it.productId == product.id }
-        val rebuilt = BatchManager.buildCartLinesForProduct(
-            product = product,
-            productBatches = prodBatches,
-            totalQty = newTotalQty,
-            settings = settings.value,
-            nowMs = System.currentTimeMillis()
-        )
+        val rebuiltQty = BatchManager.roundQty((newTotalQty - otherManualQty).coerceAtLeast(0.0))
+        val rebuiltNonManual = if (rebuiltQty > BatchManager.EPSILON) {
+            BatchManager.buildCartLinesForProduct(
+                product = product,
+                productBatches = prodBatches,
+                totalQty = rebuiltQty,
+                settings = st,
+                nowMs = System.currentTimeMillis()
+            )
+        } else {
+            emptyList()
+        }
+        val combinedLines = if (otherManualLines.isNotEmpty()) {
+            otherManualLines + rebuiltNonManual
+        } else {
+            rebuiltNonManual
+        }
         val firstIdx = current.indexOfFirst { it.productId == target.productId }
         val withoutProduct = current.filterNot { it.productId == target.productId }.toMutableList()
         if (firstIdx >= 0) {
-            withoutProduct.addAll(firstIdx.coerceAtMost(withoutProduct.size), rebuilt)
+            withoutProduct.addAll(firstIdx.coerceAtMost(withoutProduct.size), combinedLines)
         } else {
-            withoutProduct.addAll(rebuilt)
+            withoutProduct.addAll(combinedLines)
         }
         _cartItems.value = withoutProduct
     }
@@ -1097,13 +1193,85 @@ class SwiftPosViewModel(
                         manualDiscountOverride = o.optBoolean("manualDiscountOverride", false)
                     )
                 }
-                _cartItems.value = restored
-                _orderDiscountType.value = DiscountType.entries.firstOrNull { it.name == order.orderDiscountType }
-                    ?: DiscountType.NONE
-                _orderDiscountValue.value = order.orderDiscountValue
+                val st = repository.getSettingsOnce() ?: settings.value
+                val strings = com.example.i18n.Translations.forCode(st.languageCode)
+                val now = System.currentTimeMillis()
+
+                val finalCart: List<CartItem>
+                val stockChanges = mutableListOf<String>()
+
+                if (st.allowSellOutOfStock) {
+                    finalCart = restored
+                } else {
+                    val grouped = linkedMapOf<String, MutableList<CartItem>>()
+                    restored.forEach { item ->
+                        grouped.getOrPut(item.productId) { mutableListOf() }.add(item)
+                    }
+                    val adjusted = mutableListOf<CartItem>()
+                    for ((prodId, lines) in grouped) {
+                        val dbProd = repository.getProductByIdOnce(prodId)
+                        val dbBatches = repository.getBatchesForProductOnce(prodId)
+                        val available = if (dbProd != null) {
+                            BatchManager.availableStock(dbProd, dbBatches)
+                        } else {
+                            0.0
+                        }
+                        val requestedTotal = BatchManager.roundQty(lines.sumOf { it.quantity })
+                        val displayName = dbProd?.name ?: lines.first().name
+                        when {
+                            available <= BatchManager.EPSILON -> {
+                                stockChanges += "$displayName (${strings.removedOutOfStockLabel})"
+                            }
+                            requestedTotal > available + BatchManager.EPSILON -> {
+                                val hasManualOverride = lines.any { it.manualDiscountOverride }
+                                if (!hasManualOverride && dbProd != null) {
+                                    adjusted += BatchManager.buildCartLinesForProduct(
+                                        product = dbProd,
+                                        productBatches = dbBatches,
+                                        totalQty = available,
+                                        settings = st,
+                                        nowMs = now
+                                    )
+                                } else {
+                                    var remaining = available
+                                    for (line in lines) {
+                                        if (remaining <= BatchManager.EPSILON) break
+                                        val take = BatchManager.roundQty(minOf(line.quantity, remaining))
+                                        if (take > BatchManager.EPSILON) {
+                                            adjusted += line.copy(quantity = take)
+                                            remaining = BatchManager.roundQty((remaining - take).coerceAtLeast(0.0))
+                                        }
+                                    }
+                                }
+                                stockChanges += "$displayName (${com.example.util.SmsHelper.formatQuantity(requestedTotal)} -> ${com.example.util.SmsHelper.formatQuantity(available)})"
+                            }
+                            else -> {
+                                adjusted += lines
+                            }
+                        }
+                    }
+                    finalCart = adjusted
+                }
+
+                _cartItems.value = finalCart
+                if (finalCart.isEmpty()) {
+                    _orderDiscountType.value = DiscountType.NONE
+                    _orderDiscountValue.value = 0.0
+                } else {
+                    _orderDiscountType.value = DiscountType.entries.firstOrNull { it.name == order.orderDiscountType }
+                        ?: DiscountType.NONE
+                    _orderDiscountValue.value = order.orderDiscountValue
+                }
                 repository.deleteHeldOrder(order.id)
                 triggerImmediateDriveSync("Held order resumed: ${order.label}")
-                emitMessage("Resumed ${order.label}")
+                if (stockChanges.isEmpty()) {
+                    emitMessage("Resumed ${order.label}")
+                } else {
+                    emitMessage(
+                        "${strings.heldOrderStockAdjustedPrefix}: ${stockChanges.joinToString(", ")}",
+                        isWarning = true
+                    )
+                }
             } catch (_: Exception) {
                 emitMessage("Failed to resume held order", isWarning = true)
             }
@@ -1185,8 +1353,27 @@ class SwiftPosViewModel(
             ?: customerPhone?.trim()?.takeIf { it.isNotBlank() }
 
         viewModelScope.launch {
+            // Final authoritative stock check against live Room database before saving sale
+            val latestSettings = repository.getSettingsOnce() ?: st
+            if (!latestSettings.allowSellOutOfStock) {
+                val shortfalls = repository.checkStockShortfalls(lineItems)
+                if (shortfalls.isNotEmpty()) {
+                    val strings = com.example.i18n.Translations.forCode(latestSettings.languageCode)
+                    val affectedList = shortfalls.joinToString(", ") { sf ->
+                        val availStr = com.example.util.SmsHelper.formatQuantity(sf.availableQty)
+                        val reqStr = com.example.util.SmsHelper.formatQuantity(sf.requestedQty)
+                        "${sf.productName} ($availStr/$reqStr)"
+                    }
+                    emitMessage(
+                        "${strings.checkoutInsufficientStockPrefix}: $affectedList",
+                        isWarning = true
+                    )
+                    return@launch
+                }
+            }
+
             // Load authoritative loyalty members from Room so prior balance is never missed or overwritten
-            val dbExistingMember = if (st.loyaltyEnabled && !resolvedLoyaltyPhone.isNullOrBlank()) {
+            val dbExistingMember = if (latestSettings.loyaltyEnabled && !resolvedLoyaltyPhone.isNullOrBlank()) {
                 val allMembers = repository.getAllLoyaltyMembersOnce()
                 LoyaltyEngine.findMemberByPhone(allMembers, resolvedLoyaltyPhone)
                     ?: LoyaltyEngine.findMemberByPhone(loyaltyMembers.value, resolvedLoyaltyPhone)

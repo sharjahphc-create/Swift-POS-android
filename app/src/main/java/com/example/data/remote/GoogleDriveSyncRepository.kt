@@ -802,6 +802,7 @@ class GoogleDriveSyncRepository(
                             put("requireApprovalCashOut", st.requireApprovalCashOut)
                             put("approvalCashOutLimit", st.approvalCashOutLimit.coerceAtLeast(0.0))
                             put("requireApprovalStockAdjust", st.requireApprovalStockAdjust)
+                            put("allowSellOutOfStock", st.allowSellOutOfStock)
                         }
                     )
                 }
@@ -1232,7 +1233,8 @@ class GoogleDriveSyncRepository(
                         requireApprovalCashOut = s.optBoolean("requireApprovalCashOut", true),
                         approvalCashOutLimit = s.optDouble("approvalCashOutLimit", 100.0)
                             .takeIf { !it.isNaN() && !it.isInfinite() }?.coerceAtLeast(0.0) ?: 100.0,
-                        requireApprovalStockAdjust = s.optBoolean("requireApprovalStockAdjust", false)
+                        requireApprovalStockAdjust = s.optBoolean("requireApprovalStockAdjust", false),
+                        allowSellOutOfStock = s.optBoolean("allowSellOutOfStock", false)
                     )
                 }
 
